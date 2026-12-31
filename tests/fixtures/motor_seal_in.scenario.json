@@ -1,0 +1,45 @@
+{
+  "pou": "Main",
+  "initial": {
+    "Start_PB": false,
+    "Stop_PB": false,
+    "Overload_OK": true,
+    "Motor_Run": false
+  },
+  "scans": [
+    {
+      "inputs": {
+        "Start_PB": true
+      },
+      "expect": {
+        "Motor_Run": true
+      }
+    },
+    {
+      "inputs": {
+        "Start_PB": false
+      },
+      "expect": {
+        "Motor_Run": true
+      }
+    },
+    {
+      "inputs": {
+        "Stop_PB": true
+      },
+      "expect": {
+        "Motor_Run": false
+      }
+    },
+    {
+      "inputs": {
+        "Stop_PB": false,
+        "Start_PB": true,
+        "Overload_OK": false
+      },
+      "expect": {
+        "Motor_Run": false
+      }
+    }
+  ]
+}
