@@ -7,8 +7,16 @@
 //! - IEC 61131-3 Structured Text (`.st`, `.iec`) — import via `iec61131`
 //! - Beckhoff TwinCAT XML (`.TcPOU`, `.TcGVL`, `.TcDUT`) — import via `roxmltree`
 //!
+//! PLCopen graphical bodies (`LD` / `FBD` / `SFC`) are lowered by following
+//! `localId` / `refLocalId` links (see the `plcopen_graph` module): LD
+//! connection graphs are reduced into series/parallel rung trees with a
+//! union-find over electrical nets.
+//!
 //! Lossy mappings record explicit [`ConversionWarning`] entries instead of
 //! silently dropping constructs.
+
+mod plcopen_graph;
+mod twincat_decl;
 
 use l5x::rll::{parse_rung, Operand, RungElement};
 use plc_ir::{
@@ -194,22 +202,31 @@ pub fn import_plcopen_xml(xml: &str, fallback_name: &str) -> Result<Project, IoE
                 (PouLanguage::Il, PouBody::InstructionList(text))
             } else if let Some(ld_node) = body_node.children().find(|n| n.tag_name().name() == "LD")
             {
-                let rungs = import_plcopen_ld(ld_node, &name, &mut project.warnings);
+                let rungs = plcopen_graph::import_ld(ld_node, &name, &mut project.warnings);
                 (PouLanguage::Ld, PouBody::Ladder(rungs))
-            } else if body_node.children().any(|n| n.tag_name().name() == "FBD") {
-                project.warnings.push(ConversionWarning::warn(
-                    "PLCOPEN_FBD_PARTIAL",
-                    format!("pou:{name}"),
-                    "PLCopen FBD layout import is scheduled for phase 2; body marked empty",
-                ));
-                (PouLanguage::Fbd, PouBody::Empty)
-            } else if body_node.children().any(|n| n.tag_name().name() == "SFC") {
-                project.warnings.push(ConversionWarning::warn(
-                    "PLCOPEN_SFC_PARTIAL",
-                    format!("pou:{name}"),
-                    "PLCopen SFC import is scheduled for phase 2; body marked empty",
-                ));
-                (PouLanguage::Sfc, PouBody::Empty)
+            } else if let Some(fbd_node) =
+                body_node.children().find(|n| n.tag_name().name() == "FBD")
+            {
+                let graph = plcopen_graph::import_fbd(fbd_node, &name, &mut project.warnings);
+                (PouLanguage::Fbd, PouBody::Fbd(graph))
+            } else if let Some(sfc_node) =
+                body_node.children().find(|n| n.tag_name().name() == "SFC")
+            {
+                let chart = plcopen_graph::import_sfc(sfc_node, &name, &mut project.warnings);
+                for section in ["actions", "transitions"] {
+                    if let Some(sec) = pou_node.children().find(|n| n.tag_name().name() == section)
+                    {
+                        let count = sec.children().filter(|n| n.is_element()).count();
+                        project.warnings.push(ConversionWarning::warn(
+                            "PLCOPEN_SFC_BODIES_SKIPPED",
+                            format!("pou:{name}"),
+                            format!(
+                                "{count} named SFC {section} body(ies) are referenced by name only; their bodies are not lowered"
+                            ),
+                        ));
+                    }
+                }
+                (PouLanguage::Sfc, PouBody::Sfc(chart))
             } else {
                 (PouLanguage::Unknown, PouBody::Empty)
             }
@@ -272,93 +289,6 @@ fn collect_xml_text(node: Node<'_, '_>) -> String {
         }
     }
     out.trim().to_string()
-}
-
-fn import_plcopen_ld(
-    ld_node: Node<'_, '_>,
-    pou_name: &str,
-    warnings: &mut Vec<ConversionWarning>,
-) -> Vec<Rung> {
-    // Minimal deterministic extraction preserving contacts/coils/blocks in document order.
-    // Complex arbitrary TC6 connection graphs emit an explicit warning.
-    let mut items = Vec::new();
-    let mut has_wire_links = false;
-    for el in ld_node.children().filter(|n| n.is_element()) {
-        let id = el.attribute("localId").unwrap_or("0").to_string();
-        match el.tag_name().name() {
-            "contact" => {
-                let operand = el
-                    .children()
-                    .find(|n| n.tag_name().name() == "variable")
-                    .map(collect_xml_text)
-                    .unwrap_or_default();
-                let negated = el.attribute("negated") == Some("true");
-                let edge = el.attribute("edge").unwrap_or("none");
-                let contact_kind = match (negated, edge) {
-                    (_, "rising") => ContactKind::RisingEdge,
-                    (_, "falling") => ContactKind::FallingEdge,
-                    (true, _) => ContactKind::Negated,
-                    _ => ContactKind::Normal,
-                };
-                if el
-                    .descendants()
-                    .any(|d| d.tag_name().name() == "connection")
-                {
-                    has_wire_links = true;
-                }
-                items.push(LdNode::Contact {
-                    id,
-                    operand,
-                    contact_kind,
-                });
-            }
-            "coil" => {
-                let operand = el
-                    .children()
-                    .find(|n| n.tag_name().name() == "variable")
-                    .map(collect_xml_text)
-                    .unwrap_or_default();
-                let negated = el.attribute("negated") == Some("true");
-                let storage = el.attribute("storage").unwrap_or("none");
-                let coil_kind = match (negated, storage) {
-                    (_, "set") => CoilKind::Set,
-                    (_, "reset") => CoilKind::Reset,
-                    (true, _) => CoilKind::Negated,
-                    _ => CoilKind::Normal,
-                };
-                items.push(LdNode::Coil {
-                    id,
-                    operand,
-                    coil_kind,
-                });
-            }
-            "leftPowerRail" | "rightPowerRail" | "inVariable" | "outVariable" => {}
-            other => {
-                warnings.push(ConversionWarning::warn(
-                    "PLCOPEN_LD_ELEMENT_SKIPPED",
-                    format!("pou:{pou_name}"),
-                    format!("LD element '{other}' (localId={id}) not yet reduced into rung tree"),
-                ));
-            }
-        }
-    }
-    if has_wire_links {
-        warnings.push(ConversionWarning::info(
-            "PLCOPEN_LD_WIRE_FLAT",
-            format!("pou:{pou_name}"),
-            "TC6 connectionPointIn links flattened to document-order series; union-find reduction scheduled for phase 2",
-        ));
-    }
-    if items.is_empty() {
-        Vec::new()
-    } else {
-        vec![Rung {
-            number: 0,
-            comment: None,
-            root: LdNode::Series { items },
-            raw_text: None,
-        }]
-    }
 }
 
 /// Export neutral [`Project`] to PLCopen TC6 v2.01 XML using `quick-xml`.
@@ -732,12 +662,18 @@ pub fn import_l5x_xml(xml: &str, fallback_name: &str) -> Result<Project, IoError
                             .map(collect_xml_text)
                             .unwrap_or_default();
                         let parsed = parse_rung(&text);
+                        let rung_path = format!("pou:{full_name}#rung{num}");
                         let root = if let Some(content) = parsed.content {
-                            lower_l5x_elements(&content.elements, &mut counter)
+                            lower_l5x_elements(
+                                &content.elements,
+                                &mut counter,
+                                &rung_path,
+                                &mut project.warnings,
+                            )
                         } else {
                             project.warnings.push(ConversionWarning::warn(
                                 "L5X_RLL_PARSE_FAIL",
-                                format!("pou:{full_name}#rung{num}"),
+                                rung_path.as_str(),
                                 format!(
                                     "Failed to parse rung text: {}",
                                     parsed
@@ -764,6 +700,24 @@ pub fn import_l5x_xml(xml: &str, fallback_name: &str) -> Result<Project, IoError
                         body: PouBody::Ladder(rungs),
                         span: None,
                     });
+                } else if rtype == "ST" {
+                    let source = l5x_st_source(r);
+                    if source.trim().is_empty() {
+                        project.warnings.push(ConversionWarning::warn(
+                            "L5X_ST_EMPTY",
+                            format!("pou:{full_name}"),
+                            "ST routine has no <STContent><Line> text",
+                        ));
+                    }
+                    project.pous.push(Pou {
+                        name: full_name,
+                        kind: PouKind::Program,
+                        language: PouLanguage::St,
+                        return_type: None,
+                        variables: local_tags.clone(),
+                        body: PouBody::StructuredText(source),
+                        span: None,
+                    });
                 } else {
                     project.warnings.push(ConversionWarning::warn(
                         "L5X_ROUTINE_PARTIAL",
@@ -777,80 +731,144 @@ pub fn import_l5x_xml(xml: &str, fallback_name: &str) -> Result<Project, IoError
     Ok(project)
 }
 
-fn lower_l5x_elements(elems: &[RungElement], counter: &mut usize) -> LdNode {
-    let items: Vec<LdNode> = elems
-        .iter()
-        .map(|el| match el {
+/// Join `<STContent><Line Number="n">` entries (sorted by `Number`) into ST source.
+fn l5x_st_source(routine: Node<'_, '_>) -> String {
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    if let Some(content) = routine
+        .children()
+        .find(|n| n.tag_name().name() == "STContent")
+    {
+        for (idx, line) in content
+            .children()
+            .filter(|n| n.tag_name().name() == "Line")
+            .enumerate()
+        {
+            let number = line
+                .attribute("Number")
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(idx);
+            let text: String = line
+                .descendants()
+                .filter(|d| d.is_text())
+                .filter_map(|d| d.text())
+                .collect();
+            lines.push((number, text.trim_end().to_string()));
+        }
+    }
+    lines.sort_by_key(|(number, _)| *number);
+    lines
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Rockwell instructions lowered to [`LdNode::Block`] with positional `IN<n>` pins.
+const L5X_KNOWN_BLOCKS: &[&str] = &[
+    "TON", "TOF", "RTO", "CTU", "CTD", "RES", "MOV", "COP", "CLR", "ADD", "SUB", "MUL", "DIV",
+    "EQU", "NEQ", "LES", "LEQ", "GRT", "GEQ", "LIM", "JSR", "RET", "JMP", "LBL", "AFI", "NOP",
+];
+
+fn lower_l5x_instruction(
+    instr: &l5x::rll::Instruction,
+    id: String,
+    path: &str,
+    warnings: &mut Vec<ConversionWarning>,
+) -> LdNode {
+    let mnem = instr.mnemonic.to_ascii_uppercase();
+    let first_op = instr
+        .operands
+        .first()
+        .and_then(|o| match o {
+            Operand::Value(v) => Some(v.clone()),
+            Operand::Inferred => None,
+        })
+        .unwrap_or_default();
+    let (contact, coil) = match mnem.as_str() {
+        "XIC" => (Some(ContactKind::Normal), None),
+        "XIO" => (Some(ContactKind::Negated), None),
+        "ONS" => (Some(ContactKind::RisingEdge), None),
+        "OTE" => (None, Some(CoilKind::Normal)),
+        "OTL" => (None, Some(CoilKind::Set)),
+        "OTU" => (None, Some(CoilKind::Reset)),
+        _ => (None, None),
+    };
+    if let Some(contact_kind) = contact {
+        return LdNode::Contact {
+            id,
+            operand: first_op,
+            contact_kind,
+        };
+    }
+    if let Some(coil_kind) = coil {
+        return LdNode::Coil {
+            id,
+            operand: first_op,
+            coil_kind,
+        };
+    }
+    if L5X_KNOWN_BLOCKS.contains(&mnem.as_str()) {
+        warnings.push(ConversionWarning::info(
+            "L5X_INSTRUCTION_GENERIC_PINS",
+            path,
+            format!("instruction {mnem} ({id}) kept as a block with positional IN<n> operand pins"),
+        ));
+    } else {
+        warnings.push(ConversionWarning::warn(
+            "L5X_INSTRUCTION_UNKNOWN",
+            path,
+            format!(
+                "unknown instruction {mnem} ({id}) kept as an opaque block; operand roles and power-flow semantics are not modelled"
+            ),
+        ));
+    }
+    LdNode::Block {
+        id,
+        name: mnem,
+        instance: None,
+        inputs: instr
+            .operands
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, op)| {
+                op.as_value().map(|v| PinBinding {
+                    pin: format!("IN{idx}"),
+                    operand: v.to_string(),
+                })
+            })
+            .collect(),
+        outputs: Vec::new(),
+    }
+}
+
+fn lower_l5x_elements(
+    elems: &[RungElement],
+    counter: &mut usize,
+    path: &str,
+    warnings: &mut Vec<ConversionWarning>,
+) -> LdNode {
+    let mut items: Vec<LdNode> = Vec::with_capacity(elems.len());
+    for el in elems {
+        match el {
             RungElement::Instruction(instr) => {
                 let id = format!("n{}", *counter);
                 *counter += 1;
-                let mnem = instr.mnemonic.to_ascii_uppercase();
-                let first_op = instr
-                    .operands
-                    .first()
-                    .and_then(|o| match o {
-                        Operand::Value(v) => Some(v.clone()),
-                        Operand::Inferred => None,
-                    })
-                    .unwrap_or_default();
-                match mnem.as_str() {
-                    "XIC" => LdNode::Contact {
-                        id,
-                        operand: first_op,
-                        contact_kind: ContactKind::Normal,
-                    },
-                    "XIO" => LdNode::Contact {
-                        id,
-                        operand: first_op,
-                        contact_kind: ContactKind::Negated,
-                    },
-                    "ONS" => LdNode::Contact {
-                        id,
-                        operand: first_op,
-                        contact_kind: ContactKind::RisingEdge,
-                    },
-                    "OTE" => LdNode::Coil {
-                        id,
-                        operand: first_op,
-                        coil_kind: CoilKind::Normal,
-                    },
-                    "OTL" => LdNode::Coil {
-                        id,
-                        operand: first_op,
-                        coil_kind: CoilKind::Set,
-                    },
-                    "OTU" => LdNode::Coil {
-                        id,
-                        operand: first_op,
-                        coil_kind: CoilKind::Reset,
-                    },
-                    _ => LdNode::Block {
-                        id,
-                        name: mnem,
-                        instance: None,
-                        inputs: instr
-                            .operands
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, op)| {
-                                op.as_value().map(|v| PinBinding {
-                                    pin: format!("IN{idx}"),
-                                    operand: v.to_string(),
-                                })
-                            })
-                            .collect(),
-                        outputs: Vec::new(),
-                    },
-                }
+                items.push(lower_l5x_instruction(instr, id, path, warnings));
             }
-            RungElement::Parallel(branches) => LdNode::Parallel {
-                branches: branches
-                    .iter()
-                    .map(|b| lower_l5x_elements(&b.elements, counter))
-                    .collect(),
-            },
-        })
-        .collect();
+            RungElement::Parallel(branches) => {
+                let mut lowered = Vec::with_capacity(branches.len());
+                for branch in branches {
+                    lowered.push(lower_l5x_elements(
+                        &branch.elements,
+                        counter,
+                        path,
+                        warnings,
+                    ));
+                }
+                items.push(LdNode::Parallel { branches: lowered });
+            }
+        }
+    }
     if items.len() == 1 {
         items.into_iter().next().unwrap_or(LdNode::Empty)
     } else {
@@ -918,22 +936,66 @@ pub fn import_structured_text(src: &str, fallback_name: &str) -> Result<Project,
     Ok(project)
 }
 
-/// Import Beckhoff TwinCAT XML (`.TcPOU` / `.TcGVL`) using `roxmltree`.
+/// Import Beckhoff TwinCAT XML (`.TcPOU` / `.TcGVL` / `.TcDUT`) using `roxmltree`.
+///
+/// * `<POU>`: kind / return type / variables come from the `<Declaration>`
+///   header and `VAR*` sections; the body keeps declaration + `<Implementation><ST>`.
+/// * `<GVL>`: every `VAR_GLOBAL` entry becomes a [`Project::global_tags`] tag.
+/// * `<DUT>`: `STRUCT` / `UNION` / enumeration / alias definitions become
+///   [`Project::data_types`].
 pub fn import_twincat_xml(xml: &str, fallback_name: &str) -> Result<Project, IoError> {
     let doc = Document::parse(xml).map_err(|e| IoError::Xml(e.to_string()))?;
     let mut project = Project::new(fallback_name, SourceFormat::TwincatXml);
     for pou in doc.descendants().filter(|n| n.tag_name().name() == "POU") {
         let name = pou.attribute("Name").unwrap_or("TwinCatPOU").to_string();
-        let decl = pou
+        let path = format!("pou:{name}");
+        let decl = twincat_declaration(pou);
+        let implementation = pou
             .children()
-            .find(|n| n.tag_name().name() == "Declaration")
-            .map(collect_xml_text)
-            .unwrap_or_default();
-        let st = pou
-            .descendants()
-            .find(|n| n.tag_name().name() == "ST")
-            .map(collect_xml_text)
-            .unwrap_or_default();
+            .find(|n| n.tag_name().name() == "Implementation");
+        let st = implementation
+            .and_then(|imp| imp.children().find(|n| n.tag_name().name() == "ST"))
+            .map(collect_xml_text);
+        if let Some(imp) = implementation {
+            for other in imp
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() != "ST")
+            {
+                project.warnings.push(ConversionWarning::warn(
+                    "TWINCAT_IMPLEMENTATION_UNSUPPORTED",
+                    path.as_str(),
+                    format!(
+                        "<{}> implementation is not lowered; only ST bodies are imported",
+                        other.tag_name().name()
+                    ),
+                ));
+            }
+        }
+        for member in pou.children().filter(|n| {
+            matches!(
+                n.tag_name().name(),
+                "Method" | "Action" | "Property" | "Transition"
+            )
+        }) {
+            project.warnings.push(ConversionWarning::warn(
+                "TWINCAT_POU_MEMBER_SKIPPED",
+                path.as_str(),
+                format!(
+                    "{} '{}' of POU is not imported",
+                    member.tag_name().name(),
+                    member.attribute("Name").unwrap_or("?")
+                ),
+            ));
+        }
+        let (kind, return_type) =
+            twincat_decl::parse_pou_header(&decl).unwrap_or((PouKind::Program, None));
+        let variables = twincat_decl::parse_var_declarations(
+            &decl,
+            VarScope::Local,
+            &path,
+            &mut project.warnings,
+        );
+        let st = st.unwrap_or_default();
         let combined = if decl.is_empty() {
             st
         } else {
@@ -941,20 +1003,548 @@ pub fn import_twincat_xml(xml: &str, fallback_name: &str) -> Result<Project, IoE
         };
         project.pous.push(Pou {
             name,
-            kind: PouKind::Program,
+            kind,
             language: PouLanguage::St,
-            return_type: None,
-            variables: Vec::new(),
+            return_type,
+            variables,
             body: PouBody::StructuredText(combined),
             span: None,
         });
     }
+    for gvl in doc.descendants().filter(|n| n.tag_name().name() == "GVL") {
+        let name = gvl.attribute("Name").unwrap_or("GVL");
+        let path = format!("gvl:{name}");
+        let decl = twincat_declaration(gvl);
+        let tags = twincat_decl::parse_var_declarations(
+            &decl,
+            VarScope::Global,
+            &path,
+            &mut project.warnings,
+        );
+        if tags.is_empty() && !decl.trim().is_empty() {
+            project.warnings.push(ConversionWarning::warn(
+                "TWINCAT_GVL_EMPTY",
+                path.as_str(),
+                "GVL declaration contains no recognisable VAR_GLOBAL entries",
+            ));
+        }
+        project.global_tags.extend(tags);
+    }
+    for dut in doc.descendants().filter(|n| n.tag_name().name() == "DUT") {
+        let name = dut.attribute("Name").unwrap_or("DUT");
+        let path = format!("dut:{name}");
+        let decl = twincat_declaration(dut);
+        let defs = twincat_decl::parse_dut_declaration(&decl, name, &path, &mut project.warnings);
+        project.data_types.extend(defs);
+    }
     Ok(project)
+}
+
+fn twincat_declaration(node: Node<'_, '_>) -> String {
+    node.children()
+        .find(|n| n.tag_name().name() == "Declaration")
+        .map(collect_xml_text)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plc_ir::FbdNodeKind;
+
+    const PLCOPEN_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/plcopen_ld_fbd_sfc.xml"
+    ));
+    const TCGVL_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/sample.TcGVL"
+    ));
+    const TCDUT_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/sample.TcDUT"
+    ));
+
+    fn has_warning(project: &Project, code: &str) -> bool {
+        project.warnings.iter().any(|w| w.code == code)
+    }
+
+    fn pou<'a>(project: &'a Project, name: &str) -> &'a Pou {
+        project
+            .pous
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("missing POU {name}"))
+    }
+
+    fn ladder(pou: &Pou) -> &[Rung] {
+        match &pou.body {
+            PouBody::Ladder(rungs) => rungs,
+            other => panic!("expected ladder body, got {other:?}"),
+        }
+    }
+
+    fn ld_project(ld_body: &str) -> Project {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201">
+  <fileHeader companyName="t" productName="t" productVersion="1" creationDateTime="2026-12-31T00:00:00"/>
+  <contentHeader name="LdCase"/>
+  <types><dataTypes/><pous>
+    <pou name="Main" pouType="program"><body><LD>{ld_body}</LD></body></pou>
+  </pous></types>
+</project>"#
+        );
+        import_plcopen_xml(&xml, "fallback").expect("import LD case")
+    }
+
+    fn contact(id: u32, operand: &str, refs: &[u32]) -> String {
+        let links: String = refs
+            .iter()
+            .map(|r| format!(r#"<connection refLocalId="{r}"/>"#))
+            .collect();
+        format!(
+            r#"<contact localId="{id}"><connectionPointIn>{links}</connectionPointIn><connectionPointOut/><variable>{operand}</variable></contact>"#
+        )
+    }
+
+    fn coil(id: u32, operand: &str, refs: &[u32]) -> String {
+        let links: String = refs
+            .iter()
+            .map(|r| format!(r#"<connection refLocalId="{r}"/>"#))
+            .collect();
+        format!(
+            r#"<coil localId="{id}"><connectionPointIn>{links}</connectionPointIn><connectionPointOut/><variable>{operand}</variable></coil>"#
+        )
+    }
+
+    fn right_rail(id: u32, refs: &[u32]) -> String {
+        let links: String = refs
+            .iter()
+            .map(|r| format!(r#"<connection refLocalId="{r}"/>"#))
+            .collect();
+        format!(
+            r#"<rightPowerRail localId="{id}"><connectionPointIn>{links}</connectionPointIn></rightPowerRail>"#
+        )
+    }
+
+    const LEFT_RAIL: &str = r#"<leftPowerRail localId="1"><connectionPointOut/></leftPowerRail>"#;
+
+    #[test]
+    fn plcopen_ld_reduces_parallel_join_into_tree() {
+        let proj = import_plcopen_xml(PLCOPEN_FIXTURE, "fallback").expect("import fixture");
+        assert_eq!(proj.name, "GraphicDemo");
+        assert_eq!(proj.pous.len(), 3);
+        let rungs = ladder(pou(&proj, "MotorLD"));
+        assert_eq!(rungs.len(), 2);
+        assert_eq!(
+            rungs[0].to_canonical_text(),
+            "[XIC(Start_PB) , XIC(Motor_Run)] XIO(Stop_PB) OTE(Motor_Run)"
+        );
+        match &rungs[0].root {
+            LdNode::Series { items } => {
+                assert_eq!(items.len(), 3);
+                assert!(matches!(&items[0], LdNode::Parallel { branches } if branches.len() == 2));
+            }
+            other => panic!("expected series root, got {other:?}"),
+        }
+        assert_eq!(
+            rungs[1].to_canonical_text(),
+            "XIC(Motor_Run) TON(RunTimer, PT:=T#5s, ET=>Elapsed) [OTE(Alarm) , OTL(Latched)]"
+        );
+        assert!(!proj
+            .warnings
+            .iter()
+            .any(|w| w.code.starts_with("PLCOPEN_LD_") && w.path == "pou:MotorLD"));
+    }
+
+    #[test]
+    fn plcopen_fbd_maps_nodes_edges_and_lossy_attributes() {
+        let proj = import_plcopen_xml(PLCOPEN_FIXTURE, "fallback").expect("import fixture");
+        let calc = pou(&proj, "CalcFBD");
+        assert_eq!(calc.language, PouLanguage::Fbd);
+        let PouBody::Fbd(graph) = &calc.body else {
+            panic!("expected FBD body");
+        };
+        assert_eq!(graph.nodes.len(), 7);
+        assert_eq!(graph.edges.len(), 6);
+        let count = |kind: FbdNodeKind| graph.nodes.iter().filter(|n| n.kind == kind).count();
+        assert_eq!(count(FbdNodeKind::Block), 2);
+        assert_eq!(count(FbdNodeKind::VariableRead), 2);
+        assert_eq!(count(FbdNodeKind::Constant), 1);
+        assert_eq!(count(FbdNodeKind::VariableWrite), 2);
+        assert!(graph.edges.iter().any(|e| e.from_node == "4"
+            && e.from_pin.as_deref() == Some("OUT")
+            && e.to_node == "5"
+            && e.to_pin.as_deref() == Some("IN1")));
+        assert!(calc.collect_callees().contains("ADD"));
+        assert!(calc.collect_tag_refs().writes.contains("Sum"));
+        assert!(has_warning(&proj, "PLCOPEN_FBD_NEGATION_DROPPED"));
+        assert!(has_warning(&proj, "PLCOPEN_FBD_EXEC_ORDER_DROPPED"));
+        assert!(!has_warning(&proj, "PLCOPEN_FBD_PARTIAL"));
+    }
+
+    #[test]
+    fn plcopen_sfc_resolves_divergence_and_jump() {
+        let proj = import_plcopen_xml(PLCOPEN_FIXTURE, "fallback").expect("import fixture");
+        let seq = pou(&proj, "SeqSFC");
+        assert_eq!(seq.language, PouLanguage::Sfc);
+        let PouBody::Sfc(chart) = &seq.body else {
+            panic!("expected SFC body");
+        };
+        assert_eq!(chart.steps.len(), 3);
+        assert_eq!(chart.transitions.len(), 3);
+        let init = chart.steps.iter().find(|s| s.name == "Init").expect("Init");
+        assert!(init.initial);
+        let run = chart.steps.iter().find(|s| s.name == "Run").expect("Run");
+        assert_eq!(
+            run.actions,
+            vec!["MotorOn".to_string(), "S:LatchAlarm".to_string()]
+        );
+        let edge = |from: &str, to: &str| {
+            chart
+                .transitions
+                .iter()
+                .find(|t| t.from_step == from && t.to_step == to)
+                .map(|t| t.condition.clone())
+        };
+        assert_eq!(edge("1", "3").as_deref(), Some("StartCmd"));
+        assert_eq!(edge("3", "1").as_deref(), Some("StopCmd"));
+        assert_eq!(edge("3", "10").as_deref(), Some("FaultCond"));
+        assert!(has_warning(&proj, "PLCOPEN_SFC_BODIES_SKIPPED"));
+        assert!(!has_warning(&proj, "PLCOPEN_SFC_PARTIAL"));
+    }
+
+    #[test]
+    fn plcopen_ld_bridge_is_reported_irreducible_without_dropping_elements() {
+        let body = [
+            LEFT_RAIL.to_string(),
+            contact(2, "A", &[1]),
+            contact(3, "B", &[1]),
+            contact(4, "E", &[2]),
+            contact(5, "C", &[2]),
+            contact(6, "D", &[3, 4]),
+            right_rail(7, &[5, 6]),
+        ]
+        .concat();
+        let proj = ld_project(&body);
+        assert!(has_warning(&proj, "PLCOPEN_LD_IRREDUCIBLE"));
+        let rungs = ladder(&proj.pous[0]);
+        assert_eq!(rungs.len(), 1);
+        let text = rungs[0].to_canonical_text();
+        for op in ["XIC(A)", "XIC(B)", "XIC(E)", "XIC(C)", "XIC(D)"] {
+            assert!(text.contains(op), "{op} missing from {text}");
+        }
+    }
+
+    #[test]
+    fn plcopen_ld_cycle_and_dangling_wires_warn() {
+        let cyclic = [
+            LEFT_RAIL.to_string(),
+            contact(2, "X", &[1, 3]),
+            contact(3, "Y", &[2]),
+            coil(4, "Q", &[3]),
+            right_rail(5, &[4]),
+        ]
+        .concat();
+        let proj = ld_project(&cyclic);
+        assert!(has_warning(&proj, "PLCOPEN_LD_CYCLE"));
+
+        let dangling = [
+            LEFT_RAIL.to_string(),
+            contact(2, "A", &[1]),
+            coil(3, "Q", &[2]),
+            contact(4, "Orphan", &[]),
+            coil(5, "R", &[99]),
+            right_rail(6, &[3]),
+        ]
+        .concat();
+        let proj = ld_project(&dangling);
+        assert!(has_warning(&proj, "PLCOPEN_LD_DANGLING"));
+        assert!(has_warning(&proj, "PLCOPEN_LD_DANGLING_REF"));
+        let rungs = ladder(&proj.pous[0]);
+        assert_eq!(rungs[0].to_canonical_text(), "XIC(A) OTE(Q)");
+        let all: String = rungs.iter().map(Rung::to_canonical_text).collect();
+        assert!(all.contains("XIC(Orphan)"));
+        assert!(all.contains("OTE(R)"));
+    }
+
+    #[test]
+    fn plcopen_ld_parallel_coils_and_unknown_elements() {
+        let body = [
+            LEFT_RAIL.to_string(),
+            contact(2, "A", &[1]),
+            coil(3, "Q1", &[2]),
+            coil(4, "Q2", &[2]),
+            right_rail(5, &[3, 4]),
+            r#"<comment localId="9"><content/></comment>"#.to_string(),
+        ]
+        .concat();
+        let proj = ld_project(&body);
+        let rungs = ladder(&proj.pous[0]);
+        assert_eq!(rungs.len(), 1);
+        assert_eq!(rungs[0].to_canonical_text(), "XIC(A) [OTE(Q1) , OTE(Q2)]");
+        assert!(has_warning(&proj, "PLCOPEN_LD_ELEMENT_SKIPPED"));
+    }
+
+    #[test]
+    fn twincat_gvl_extracts_global_variables() {
+        assert_eq!(
+            detect_format(Some(Path::new("sample.TcGVL")), TCGVL_FIXTURE),
+            SourceFormat::TwincatXml
+        );
+        let proj = import_twincat_xml(TCGVL_FIXTURE, "sample").expect("import gvl");
+        let names: Vec<&str> = proj.global_tags.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "bStartPB",
+                "bStopPB",
+                "nSpeedSet",
+                "aLevels",
+                "sLineName",
+                "cMaxSpeed",
+                "nRunHours",
+                "nStarts"
+            ]
+        );
+        let tag = |name: &str| {
+            proj.global_tags
+                .iter()
+                .find(|t| t.name == name)
+                .expect("tag")
+        };
+        assert_eq!(tag("bStartPB").address.as_deref(), Some("%IX0.0"));
+        assert_eq!(
+            tag("bStartPB").comment.as_deref(),
+            Some("start push button")
+        );
+        assert_eq!(tag("bStartPB").scope, VarScope::Global);
+        assert_eq!(tag("nSpeedSet").initial_value.as_deref(), Some("1500"));
+        assert_eq!(tag("nSpeedSet").comment.as_deref(), Some("rpm"));
+        assert_eq!(tag("aLevels").data_type, "ARRAY[1..4] OF REAL");
+        assert_eq!(tag("sLineName").data_type, "STRING(20)");
+        assert_eq!(tag("sLineName").initial_value.as_deref(), Some("'Line;1'"));
+        assert_eq!(tag("cMaxSpeed").scope, VarScope::Constant);
+        assert_eq!(tag("nStarts").data_type, "UDINT");
+        assert!(has_warning(&proj, "TWINCAT_PRAGMA_DROPPED"));
+        assert!(has_warning(&proj, "TWINCAT_VAR_QUALIFIER_DROPPED"));
+    }
+
+    #[test]
+    fn twincat_dut_extracts_struct_enum_and_alias() {
+        let proj = import_twincat_xml(TCDUT_FIXTURE, "sample").expect("import dut");
+        assert_eq!(proj.data_types.len(), 1);
+        let st = &proj.data_types[0];
+        assert_eq!(st.name, "ST_Motor");
+        assert_eq!(st.base_type, "STRUCT");
+        let fields: Vec<(&str, &str)> = st
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.data_type.as_str()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("bRun", "BOOL"),
+                ("rSpeed", "REAL"),
+                ("eState", "E_MotorState"),
+                ("aFaults", "ARRAY[0..7] OF BOOL")
+            ]
+        );
+        assert_eq!(st.fields[0].comment.as_deref(), Some("running feedback"));
+        assert_eq!(st.fields[1].initial_value.as_deref(), Some("0.0"));
+
+        let enum_xml = r#"<TcPlcObject><DUT Name="E_MotorState"><Declaration><![CDATA[{attribute 'strict'}
+TYPE E_MotorState :
+(
+    Idle := 0,
+    Running,
+    Fault := 99
+) INT;
+END_TYPE
+]]></Declaration></DUT></TcPlcObject>"#;
+        let proj = import_twincat_xml(enum_xml, "e").expect("import enum");
+        let en = &proj.data_types[0];
+        assert_eq!(en.base_type, "ENUM");
+        let members: Vec<(&str, Option<&str>)> = en
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.initial_value.as_deref()))
+            .collect();
+        assert_eq!(
+            members,
+            vec![
+                ("Idle", Some("0")),
+                ("Running", None),
+                ("Fault", Some("99"))
+            ]
+        );
+        assert!(en.fields.iter().all(|f| f.data_type == "INT"));
+
+        let alias_xml = r#"<TcPlcObject><DUT Name="T_Name"><Declaration><![CDATA[TYPE T_Name : STRING(80) := 'none';
+END_TYPE]]></Declaration></DUT><DUT Name="ST_Ext"><Declaration><![CDATA[TYPE ST_Ext EXTENDS ST_Motor :
+STRUCT
+    nExtra : DINT;
+END_STRUCT
+END_TYPE]]></Declaration></DUT></TcPlcObject>"#;
+        let proj = import_twincat_xml(alias_xml, "a").expect("import alias");
+        assert_eq!(proj.data_types[0].name, "T_Name");
+        assert_eq!(proj.data_types[0].base_type, "STRING(80)");
+        assert!(has_warning(&proj, "TWINCAT_DUT_DEFAULT_DROPPED"));
+        assert_eq!(proj.data_types[1].name, "ST_Ext");
+        assert_eq!(proj.data_types[1].fields.len(), 1);
+        assert_eq!(
+            proj.data_types[1].comment.as_deref(),
+            Some("EXTENDS ST_Motor")
+        );
+        assert!(has_warning(&proj, "TWINCAT_DUT_EXTENDS"));
+
+        let broken = r#"<TcPlcObject><DUT Name="Bad"><Declaration>nothing here</Declaration></DUT></TcPlcObject>"#;
+        let proj = import_twincat_xml(broken, "b").expect("import broken dut");
+        assert!(proj.data_types.is_empty());
+        assert!(has_warning(&proj, "TWINCAT_DUT_UNPARSED"));
+    }
+
+    #[test]
+    fn twincat_pou_reads_header_and_variables() {
+        let xml = r#"<TcPlcObject><POU Name="FB_Pump"><Declaration><![CDATA[FUNCTION_BLOCK FB_Pump
+VAR_INPUT
+    bEnable : BOOL;
+END_VAR
+VAR_OUTPUT
+    bRunning : BOOL;
+END_VAR
+VAR
+    tDelay : TON;
+END_VAR]]></Declaration><Implementation><ST><![CDATA[bRunning := bEnable;]]></ST></Implementation><Method Name="Reset"/></POU></TcPlcObject>"#;
+        let proj = import_twincat_xml(xml, "pump").expect("import pou");
+        let p = &proj.pous[0];
+        assert_eq!(p.kind, PouKind::FunctionBlock);
+        let vars: Vec<(&str, VarScope)> = p
+            .variables
+            .iter()
+            .map(|v| (v.name.as_str(), v.scope))
+            .collect();
+        assert_eq!(
+            vars,
+            vec![
+                ("bEnable", VarScope::Input),
+                ("bRunning", VarScope::Output),
+                ("tDelay", VarScope::Local)
+            ]
+        );
+        assert!(
+            matches!(&p.body, PouBody::StructuredText(src) if src.contains("bRunning := bEnable;"))
+        );
+        assert!(has_warning(&proj, "TWINCAT_POU_MEMBER_SKIPPED"));
+
+        let func = r#"<TcPlcObject><POU Name="F_Scale"><Declaration><![CDATA[FUNCTION F_Scale : REAL
+VAR_INPUT
+    nRaw : INT;
+END_VAR]]></Declaration><Implementation><ST><![CDATA[F_Scale := INT_TO_REAL(nRaw) / 10.0;]]></ST></Implementation></POU></TcPlcObject>"#;
+        let proj = import_twincat_xml(func, "f").expect("import function");
+        assert_eq!(proj.pous[0].kind, PouKind::Function);
+        assert_eq!(proj.pous[0].return_type.as_deref(), Some("REAL"));
+    }
+
+    #[test]
+    fn l5x_st_routine_and_unknown_instruction() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<RSLogix5000Content SchemaRevision="1.0" SoftwareRevision="32.00" TargetName="Demo" TargetType="Controller">
+  <Controller Name="DemoCtrl">
+    <Programs>
+      <Program Name="MainProgram">
+        <Tags>
+          <Tag Name="Counter" DataType="DINT"/>
+        </Tags>
+        <Routines>
+          <Routine Name="Calc" Type="ST">
+            <STContent>
+              <Line Number="1"><![CDATA[    Counter := Counter + 1;]]></Line>
+              <Line Number="0"><![CDATA[IF Run THEN]]></Line>
+              <Line Number="2"><![CDATA[END_IF;]]></Line>
+            </STContent>
+          </Routine>
+          <Routine Name="Logic" Type="RLL">
+            <RLLContent>
+              <Rung Number="0">
+                <Text><![CDATA[XIC(Run)FOO(Counter,5)TON(Tmr,?,?)OTE(Done);]]></Text>
+              </Rung>
+            </RLLContent>
+          </Routine>
+          <Routine Name="Chart" Type="SFC"/>
+        </Routines>
+      </Program>
+    </Programs>
+  </Controller>
+</RSLogix5000Content>"#;
+        let proj = import_l5x_xml(xml, "fb").expect("parse l5x");
+        let st = pou(&proj, "MainProgram.Calc");
+        assert_eq!(st.language, PouLanguage::St);
+        assert_eq!(st.variables.len(), 1);
+        assert_eq!(
+            st.body,
+            PouBody::StructuredText(
+                "IF Run THEN\n    Counter := Counter + 1;\nEND_IF;".to_string()
+            )
+        );
+        assert!(st.collect_tag_refs().reads.contains("Counter"));
+
+        let rungs = ladder(pou(&proj, "MainProgram.Logic"));
+        let LdNode::Series { items } = &rungs[0].root else {
+            panic!("expected series rung");
+        };
+        assert!(matches!(&items[1], LdNode::Block { name, inputs, .. }
+            if name == "FOO" && inputs.len() == 2));
+        assert!(proj
+            .warnings
+            .iter()
+            .any(|w| w.code == "L5X_INSTRUCTION_UNKNOWN"
+                && w.severity == plc_ir::Severity::Warning
+                && w.message.contains("FOO")));
+        assert!(proj
+            .warnings
+            .iter()
+            .any(|w| w.code == "L5X_INSTRUCTION_GENERIC_PINS" && w.message.contains("TON")));
+        assert!(proj
+            .warnings
+            .iter()
+            .any(|w| w.code == "L5X_ROUTINE_PARTIAL" && w.path == "pou:MainProgram.Chart"));
+        assert!(!proj.pous.iter().any(|p| p.name == "MainProgram.Chart"));
+    }
+
+    #[test]
+    fn plcopen_export_without_wires_still_round_trips_with_info() {
+        let mut p = Project::new("nowire", SourceFormat::IrJson);
+        p.pous.push(Pou {
+            name: "Main".into(),
+            kind: PouKind::Program,
+            language: PouLanguage::Ld,
+            return_type: None,
+            variables: vec![],
+            span: None,
+            body: PouBody::Ladder(vec![Rung {
+                number: 0,
+                comment: None,
+                raw_text: None,
+                root: LdNode::Series {
+                    items: vec![LdNode::Coil {
+                        id: "q1".into(),
+                        operand: "Out".into(),
+                        coil_kind: CoilKind::Set,
+                    }],
+                },
+            }]),
+        });
+        let xml = export_plcopen_xml(&p).expect("export");
+        let back = import_plcopen_xml(&xml, "fb").expect("import");
+        assert_eq!(ladder(&back.pous[0])[0].to_canonical_text(), "OTL(Out)");
+        assert!(back
+            .warnings
+            .iter()
+            .any(|w| w.code == "PLCOPEN_LD_NO_WIRES" && w.severity == plc_ir::Severity::Info));
+    }
 
     #[test]
     fn plcopen_xml_round_trip_preserves_pou() {
