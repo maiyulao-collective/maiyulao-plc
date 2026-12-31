@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <GVL Name="GVL_IO" Id="{2b8f6c1e-7d3a-4f5e-9a10-3c4d5e6f7a81}">
+    <Declaration><![CDATA[{attribute 'qualified_only'}
+VAR_GLOBAL
+    bStartPB    AT %IX0.0 : BOOL;   // start push button
+    bStopPB     AT %IX0.1 : BOOL;
+    nSpeedSet   : INT := 1500;      (* rpm *)
+    aLevels     : ARRAY[1..4] OF REAL;
+    sLineName   : STRING(20) := 'Line;1';
+END_VAR
+VAR_GLOBAL CONSTANT
+    cMaxSpeed   : INT := 3000;
+END_VAR
+VAR_GLOBAL PERSISTENT
+    nRunHours, nStarts : UDINT;
+END_VAR
+]]></Declaration>
+  </GVL>
+</TcPlcObject>

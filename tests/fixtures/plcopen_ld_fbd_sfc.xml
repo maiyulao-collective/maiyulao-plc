@@ -1,0 +1,245 @@
+<?xml version="1.0" encoding="utf-8"?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="maiyulao-plc" productName="maiyulao-plc" productVersion="0.1.0" creationDateTime="2026-12-31T00:00:00"/>
+  <contentHeader name="GraphicDemo">
+    <coordinateInfo>
+      <fbd><scaling x="1" y="1"/></fbd>
+      <ld><scaling x="1" y="1"/></ld>
+      <sfc><scaling x="1" y="1"/></sfc>
+    </coordinateInfo>
+  </contentHeader>
+  <types>
+    <dataTypes/>
+    <pous>
+      <pou name="MotorLD" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="RunTimer"><type><derived name="TON"/></type></variable>
+            <variable name="Elapsed"><type><TIME/></type></variable>
+          </localVars>
+        </interface>
+        <body>
+          <LD>
+            <!-- rung 0: start/stop seal-in, parallel join on contact 4 -->
+            <leftPowerRail localId="1">
+              <connectionPointOut formalParameter=""/>
+            </leftPowerRail>
+            <contact localId="2" negated="false">
+              <connectionPointIn><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Start_PB</variable>
+            </contact>
+            <contact localId="3" negated="false">
+              <connectionPointIn><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Motor_Run</variable>
+            </contact>
+            <contact localId="4" negated="true">
+              <connectionPointIn>
+                <connection refLocalId="2"/>
+                <connection refLocalId="3"/>
+              </connectionPointIn>
+              <connectionPointOut/>
+              <variable>Stop_PB</variable>
+            </contact>
+            <coil localId="5">
+              <connectionPointIn><connection refLocalId="4"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Motor_Run</variable>
+            </coil>
+            <rightPowerRail localId="6">
+              <connectionPointIn><connection refLocalId="5"/></connectionPointIn>
+            </rightPowerRail>
+            <!-- rung 1: timer block fanning out to two parallel coils -->
+            <leftPowerRail localId="10">
+              <connectionPointOut formalParameter=""/>
+            </leftPowerRail>
+            <contact localId="11">
+              <connectionPointIn><connection refLocalId="10"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Motor_Run</variable>
+            </contact>
+            <inVariable localId="12">
+              <connectionPointOut/>
+              <expression>T#5s</expression>
+            </inVariable>
+            <block localId="13" typeName="TON" instanceName="RunTimer">
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn><connection refLocalId="11"/></connectionPointIn>
+                </variable>
+                <variable formalParameter="PT">
+                  <connectionPointIn><connection refLocalId="12"/></connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="Q"><connectionPointOut/></variable>
+                <variable formalParameter="ET"><connectionPointOut/></variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="14">
+              <connectionPointIn><connection refLocalId="13" formalParameter="ET"/></connectionPointIn>
+              <expression>Elapsed</expression>
+            </outVariable>
+            <coil localId="15">
+              <connectionPointIn><connection refLocalId="13" formalParameter="Q"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Alarm</variable>
+            </coil>
+            <coil localId="16" storage="set">
+              <connectionPointIn><connection refLocalId="13" formalParameter="Q"/></connectionPointIn>
+              <connectionPointOut/>
+              <variable>Latched</variable>
+            </coil>
+            <rightPowerRail localId="17">
+              <connectionPointIn>
+                <connection refLocalId="15"/>
+                <connection refLocalId="16"/>
+              </connectionPointIn>
+            </rightPowerRail>
+          </LD>
+        </body>
+      </pou>
+      <pou name="CalcFBD" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="A"><type><INT/></type></variable>
+            <variable name="B"><type><INT/></type></variable>
+            <variable name="Sum"><type><INT/></type></variable>
+            <variable name="Over"><type><BOOL/></type></variable>
+          </localVars>
+        </interface>
+        <body>
+          <FBD>
+            <inVariable localId="1">
+              <connectionPointOut/>
+              <expression>A</expression>
+            </inVariable>
+            <inVariable localId="2">
+              <connectionPointOut/>
+              <expression>B</expression>
+            </inVariable>
+            <inVariable localId="3">
+              <connectionPointOut/>
+              <expression>100</expression>
+            </inVariable>
+            <block localId="4" typeName="ADD" executionOrderId="1">
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn><connection refLocalId="1"/></connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn><connection refLocalId="2"/></connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="OUT"><connectionPointOut/></variable>
+              </outputVariables>
+            </block>
+            <block localId="5" typeName="GT" executionOrderId="2">
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn><connection refLocalId="4" formalParameter="OUT"/></connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn><connection refLocalId="3"/></connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="OUT" negated="true"><connectionPointOut/></variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="6">
+              <connectionPointIn><connection refLocalId="4" formalParameter="OUT"/></connectionPointIn>
+              <expression>Sum</expression>
+            </outVariable>
+            <outVariable localId="7">
+              <connectionPointIn><connection refLocalId="5" formalParameter="OUT"/></connectionPointIn>
+              <expression>Over</expression>
+            </outVariable>
+          </FBD>
+        </body>
+      </pou>
+      <pou name="SeqSFC" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="StartCmd"><type><BOOL/></type></variable>
+            <variable name="StopCmd"><type><BOOL/></type></variable>
+          </localVars>
+        </interface>
+        <actions>
+          <action name="MotorOn">
+            <body>
+              <ST><xhtml:p>Motor_Run := TRUE;</xhtml:p></ST>
+            </body>
+          </action>
+        </actions>
+        <body>
+          <SFC>
+            <step localId="1" name="Init" initialStep="true">
+              <connectionPointOut formalParameter="sfc"/>
+            </step>
+            <transition localId="2">
+              <connectionPointIn><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut/>
+              <condition>
+                <inline name="StartCond">
+                  <ST><xhtml:p>StartCmd</xhtml:p></ST>
+                </inline>
+              </condition>
+            </transition>
+            <step localId="3" name="Run">
+              <connectionPointIn><connection refLocalId="2"/></connectionPointIn>
+              <connectionPointOut formalParameter="sfc"/>
+              <connectionPointOutAction formalParameter=""/>
+            </step>
+            <actionBlock localId="4">
+              <connectionPointIn><connection refLocalId="3"/></connectionPointIn>
+              <action localId="0" qualifier="N">
+                <reference name="MotorOn"/>
+              </action>
+              <action localId="0" qualifier="S">
+                <reference name="LatchAlarm"/>
+              </action>
+            </actionBlock>
+            <selectionDivergence localId="5">
+              <connectionPointIn><connection refLocalId="3"/></connectionPointIn>
+              <connectionPointOut formalParameter=""/>
+              <connectionPointOut formalParameter=""/>
+            </selectionDivergence>
+            <transition localId="6">
+              <connectionPointIn><connection refLocalId="5"/></connectionPointIn>
+              <connectionPointOut/>
+              <condition>
+                <connectionPointIn><connection refLocalId="7"/></connectionPointIn>
+              </condition>
+            </transition>
+            <inVariable localId="7">
+              <connectionPointOut/>
+              <expression>StopCmd</expression>
+            </inVariable>
+            <jumpStep localId="8" targetName="Init">
+              <connectionPointIn><connection refLocalId="6"/></connectionPointIn>
+            </jumpStep>
+            <transition localId="9">
+              <connectionPointIn><connection refLocalId="5"/></connectionPointIn>
+              <connectionPointOut/>
+              <condition>
+                <reference name="FaultCond"/>
+              </condition>
+            </transition>
+            <step localId="10" name="Fault">
+              <connectionPointIn><connection refLocalId="9"/></connectionPointIn>
+            </step>
+          </SFC>
+        </body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations/>
+  </instances>
+</project>
