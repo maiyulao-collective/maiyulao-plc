@@ -6,6 +6,8 @@
 //! - Rockwell Studio 5000 L5X (`<RSLogix5000Content ...>`) — import via `l5x::rll`
 //! - IEC 61131-3 Structured Text (`.st`, `.iec`) — import via `iec61131`
 //! - Beckhoff TwinCAT XML (`.TcPOU`, `.TcGVL`, `.TcDUT`) — import via `roxmltree`
+//! - Siemens TIA Portal Openness SimaticML XML (`<Document>` with `SW.Blocks.*` /
+//!   `SW.Tags.*`) — basic import via the [`simaticml`] module
 //!
 //! PLCopen graphical bodies (`LD` / `FBD` / `SFC`) are lowered by following
 //! `localId` / `refLocalId` links (see the `plcopen_graph` module): LD
@@ -16,7 +18,10 @@
 //! silently dropping constructs.
 
 mod plcopen_graph;
+pub mod simaticml;
 mod twincat_decl;
+
+pub use simaticml::import_simaticml_xml;
 
 use l5x::rll::{parse_rung, Operand, RungElement};
 use plc_ir::{
@@ -75,6 +80,12 @@ pub fn detect_format(path: Option<&Path>, content: &str) -> SourceFormat {
         if trimmed.contains("<TcPlcObject") {
             return SourceFormat::TwincatXml;
         }
+        if simaticml::looks_like_simaticml(trimmed) {
+            // SimaticML has no dedicated `SourceFormat` variant yet: report
+            // `Unknown` (never the ST keyword heuristic below) and let
+            // `parse_project` / `load_project` route it to `import_simaticml_xml`.
+            return SourceFormat::Unknown;
+        }
     }
     let upper = trimmed.to_ascii_uppercase();
     if upper.contains("PROGRAM ")
@@ -95,6 +106,9 @@ pub fn load_project(path: &Path) -> Result<Project, IoError> {
         .and_then(|s| s.to_str())
         .unwrap_or("project")
         .to_string();
+    if fmt == SourceFormat::Unknown && simaticml::looks_like_simaticml(&content) {
+        return import_simaticml_xml(&content, &fallback_name);
+    }
     parse_project(&content, fmt, &fallback_name)
 }
 
@@ -110,6 +124,9 @@ pub fn parse_project(
         SourceFormat::L5x => import_l5x_xml(content, fallback_name),
         SourceFormat::StructuredText => import_structured_text(content, fallback_name),
         SourceFormat::TwincatXml => import_twincat_xml(content, fallback_name),
+        SourceFormat::Unknown if simaticml::looks_like_simaticml(content) => {
+            import_simaticml_xml(content, fallback_name)
+        }
         SourceFormat::Unknown => Err(IoError::Unsupported(format!(
             "cannot detect PLC format for '{fallback_name}'"
         ))),
