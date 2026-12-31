@@ -1,0 +1,94 @@
+{
+  "schema_version": "0.1.0",
+  "name": "motor_seal_in",
+  "source_format": "ir_json",
+  "data_types": [],
+  "global_tags": [
+    {
+      "name": "Start_PB",
+      "data_type": "BOOL",
+      "scope": "global",
+      "address": "%IX0.0",
+      "comment": "Normally-open start push button"
+    },
+    {
+      "name": "Stop_PB",
+      "data_type": "BOOL",
+      "scope": "global",
+      "address": "%IX0.1",
+      "comment": "Stop push button"
+    },
+    {
+      "name": "Overload_OK",
+      "data_type": "BOOL",
+      "scope": "global",
+      "address": "%IX0.2",
+      "comment": "Thermal overload healthy contact"
+    },
+    {
+      "name": "Motor_Run",
+      "data_type": "BOOL",
+      "scope": "global",
+      "address": "%QX0.0",
+      "comment": "Main motor contactor coil"
+    }
+  ],
+  "pous": [
+    {
+      "name": "Main",
+      "kind": "program",
+      "language": "ld",
+      "variables": [],
+      "body": {
+        "type": "ladder",
+        "value": [
+          {
+            "number": 0,
+            "comment": "Start/Stop seal-in motor control",
+            "root": {
+              "kind": "series",
+              "items": [
+                {
+                  "kind": "parallel",
+                  "branches": [
+                    {
+                      "kind": "contact",
+                      "id": "c_start",
+                      "operand": "Start_PB",
+                      "contact_kind": "normal"
+                    },
+                    {
+                      "kind": "contact",
+                      "id": "c_seal",
+                      "operand": "Motor_Run",
+                      "contact_kind": "normal"
+                    }
+                  ]
+                },
+                {
+                  "kind": "contact",
+                  "id": "c_stop",
+                  "operand": "Stop_PB",
+                  "contact_kind": "negated"
+                },
+                {
+                  "kind": "contact",
+                  "id": "c_ol",
+                  "operand": "Overload_OK",
+                  "contact_kind": "normal"
+                },
+                {
+                  "kind": "coil",
+                  "id": "q_motor",
+                  "operand": "Motor_Run",
+                  "coil_kind": "normal"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "warnings": []
+}

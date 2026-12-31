@@ -1,0 +1,17 @@
+[package]
+name = "plc-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless Boolean LD single-scan evaluator and external IronPLC (v0.266.0+) CLI adapter."
+
+[dependencies]
+plc-ir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<RSLogix5000Content SchemaRevision="1.0" SoftwareRevision="32.00" TargetName="MotorDemo" TargetType="Controller">
+  <Controller Name="MotorDemo">
+    <Tags>
+      <Tag Name="Start_PB" DataType="BOOL"/>
+      <Tag Name="Stop_PB" DataType="BOOL"/>
+      <Tag Name="Motor_Run" DataType="BOOL"/>
+    </Tags>
+    <Programs>
+      <Program Name="MainProgram">
+        <Routines>
+          <Routine Name="MainRoutine" Type="RLL">
+            <RLLContent>
+              <Rung Number="0">
+                <Comment><![CDATA[Motor start/stop seal-in]]></Comment>
+                <Text><![CDATA[[XIC(Start_PB),XIC(Motor_Run)]XIO(Stop_PB)OTE(Motor_Run);]]></Text>
+              </Rung>
+            </RLLContent>
+          </Routine>
+        </Routines>
+      </Program>
+    </Programs>
+  </Controller>
+</RSLogix5000Content>

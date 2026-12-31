@@ -1,0 +1,11 @@
+/target/
+*.png
+*.svg
+*.layout.json
+!tests/fixtures/**/*
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+.codegraph/

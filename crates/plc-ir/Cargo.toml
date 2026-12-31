@@ -1,0 +1,17 @@
+[package]
+name = "plc-ir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Neutral IEC 61131-3 / PLCopen TC6-inspired intermediate representation for headless PLC tooling."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

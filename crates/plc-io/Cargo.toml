@@ -1,0 +1,22 @@
+[package]
+name = "plc-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Format detection, import, and export adapters (PLCopen TC6 XML, Rockwell L5X, ST, TwinCAT, IR JSON)."
+
+[dependencies]
+plc-ir.workspace = true
+plcopen.workspace = true
+l5x.workspace = true
+iec61131.workspace = true
+quick-xml.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

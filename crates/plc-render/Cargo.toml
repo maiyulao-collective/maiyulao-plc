@@ -1,0 +1,21 @@
+[package]
+name = "plc-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless PLC diagram renderer: deterministic LD SVG, Sugiyama FBD/SFC/call-graph SVG, resvg PNG, layout bbox JSON, and canonical text."
+
+[dependencies]
+plc-ir.workspace = true
+svg.workspace = true
+rust-sugiyama.workspace = true
+petgraph.workspace = true
+resvg.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

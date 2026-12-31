@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/plc-ir",
+    "crates/plc-io",
+    "crates/plc-render",
+    "crates/plc-lint",
+    "crates/plc-sim",
+    "crates/plc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "AGPL-3.0-only"
+repository = "https://github.com/maiyulao-collective/maiyulao-plc"
+homepage = "https://github.com/maiyulao-collective/maiyulao-plc"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[workspace.dependencies]
+plc-ir = { path = "crates/plc-ir" }
+plc-io = { path = "crates/plc-io" }
+plc-render = { path = "crates/plc-render" }
+plc-lint = { path = "crates/plc-lint" }
+plc-sim = { path = "crates/plc-sim" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+schemars = "1.2"
+clap = { version = "4.6", features = ["derive"] }
+petgraph = "0.8"
+quick-xml = "0.43"
+roxmltree = { version = "0.21", features = ["positions"] }
+plcopen = "0.3.1"
+l5x = "0.6.0"
+iec61131 = "0.7.0"
+svg = "0.18"
+rust-sugiyama = "0.4"
+resvg = "0.51"
+rmcp = { version = "3.17", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
+tempfile = "3"
