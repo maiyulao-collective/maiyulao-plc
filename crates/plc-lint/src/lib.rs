@@ -1,4 +1,48 @@
 //! Static analysis, topology verification (`petgraph`), and rung-level semantic diff.
+//!
+//! # Rules
+//!
+//! [`lint_project`] runs every default rule below; [`lint_project_with_profile`]
+//! additionally runs the opt-in naming rule `PLC018` for a [`NamingProfile`].
+//! Identifier matching follows IEC 61131-3 (ASCII case-insensitive) wherever a rule
+//! compares names across scopes.
+//!
+//! | Rule | Severity | Check |
+//! |---|---|---|
+//! | `PLC001` | error | Double non-latch coil write across rungs |
+//! | `PLC002` | info | Unused local variable / global tag |
+//! | `PLC003` | error | Undefined tag referenced in LD / FBD |
+//! | `PLC004` | warning | Empty POU, rung, textual body, FBD graph or SFC chart |
+//! | `PLC005` | error | Cycle in the POU call graph |
+//! | `PLC006` | info | Non-program POU never called |
+//! | `PLC007` | error / warning | SFC without initial step / unreachable SFC step |
+//! | `PLC008` | error | Division or `MOD` by literal zero (ST, FBD) |
+//! | `PLC009` | warning | FB instance reused in LD; `R_TRIG`/`F_TRIG` called twice in ST |
+//! | `PLC010` | warning | SFC dead-end / constant-`FALSE` trap / dangling transition |
+//! | `PLC011` | warning | ST cyclomatic complexity or LD rung count above limit |
+//! | `PLC012` | info | Undocumented variables, global tags or rungs |
+//! | `PLC013` | warning | Local variable shadows a global tag (PLCopen N5) |
+//! | `PLC014` | warning | Identifier is an IEC keyword / standard type name, or meaningless (`Temp`, `Data`, `Info`, `Buf`, `Str`) (PLCopen N3) |
+//! | `PLC015` | info | Magic number in ST code (`0`, `1`, `-1`, `0.0`, `1.0` and `VAR CONSTANT` blocks exempt) |
+//! | `PLC016` | info | POU uses the Instruction List (`IL`) language deprecated by IEC 61131-3 Ed.3 |
+//! | `PLC017` | warning | Stateful `TON`/`TOF`/`TP`/`CTU`/`CTD`/`CTUD`/`RS`/`SR` instance invoked more than once in one POU (LD / FBD / ST) |
+//! | `PLC018` | info | Naming convention violation for the selected [`NamingProfile`] (opt-in) |
+//!
+//! `PLC009` and `PLC017` may both fire for a timer/counter instance reused in LD:
+//! `PLC009` is the generic instance-reuse check, `PLC017` the type-aware state-tearing
+//! check that also covers FBD and ST.
+//!
+//! # Formal verification
+//!
+//! [`export_ld_smtlib_skeleton`] lowers a pure-Boolean Ladder POU into an SMT-LIB2
+//! single-scan transition relation for Z3 / ESBMC-PLC+ style checks.
+
+mod naming;
+mod safety;
+mod smt;
+
+pub use naming::{NamingProfile, ParseNamingProfileError};
+pub use smt::{export_ld_smtlib_skeleton, export_ld_smtlib_skeleton_with, SmtExportOptions};
 
 use petgraph::algo::is_cyclic_directed;
 use petgraph::graph::DiGraph;
@@ -120,8 +164,17 @@ pub struct VariableDiff {
     pub after_scope: Option<VarScope>,
 }
 
-/// Run deterministic static analysis rules across a [`Project`].
+/// Run deterministic static analysis rules (`PLC001`–`PLC017`) across a [`Project`].
+///
+/// Equivalent to [`lint_project_with_profile`] with [`NamingProfile::None`].
 pub fn lint_project(project: &Project) -> LintReport {
+    lint_project_with_profile(project, NamingProfile::None)
+}
+
+/// Run every default rule plus the `PLC018` naming checks for `profile`.
+///
+/// With [`NamingProfile::None`] the report is identical to [`lint_project`].
+pub fn lint_project_with_profile(project: &Project, profile: NamingProfile) -> LintReport {
     let mut findings = Vec::new();
     let global_tags = project.global_tag_names();
     let mut global_used: BTreeSet<String> = BTreeSet::new();
@@ -232,6 +285,10 @@ pub fn lint_project(project: &Project) -> LintReport {
         // complexity, missing documentation).
         check_extended_rules(project, pou, &mut findings);
 
+        // PLC013-PLC017: industrial-safety rule pack (shadowing, reserved/meaningless
+        // identifiers, magic numbers, deprecated IL, stateful instance reuse).
+        safety::check_pou(project, pou, &mut findings);
+
         // PLC002: Unused local tags
         for tag in &local_tags {
             if !all_refs.contains(tag) {
@@ -290,6 +347,12 @@ pub fn lint_project(project: &Project) -> LintReport {
 
     // PLC012: Undocumented global tags
     push_undocumented_vars(GLOBAL_SCOPE, &project.global_tags, &mut findings);
+
+    // PLC014: reserved / meaningless global tag and data type names
+    safety::check_project_identifiers(project, &mut findings);
+
+    // PLC018: opt-in naming convention profile
+    naming::check_naming(project, profile, &mut findings);
 
     // PLC005: Call-graph cycle
     if is_cyclic_directed(&call_graph) {
@@ -1799,5 +1862,640 @@ mod tests {
 
         let unchanged = diff_projects(&before, &before.clone());
         assert!(!unchanged.changed && unchanged.variable_diffs.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // M9: PLC013-PLC018, NamingProfile, SMT-LIB2 export
+    // -----------------------------------------------------------------------
+
+    fn block(id: &str, name: &str, instance: &str) -> LdNode {
+        LdNode::Block {
+            id: id.into(),
+            name: name.into(),
+            instance: Some(instance.into()),
+            inputs: vec![],
+            outputs: vec![],
+        }
+    }
+
+    fn contact(id: &str, operand: &str, kind: ContactKind) -> LdNode {
+        LdNode::Contact {
+            id: id.into(),
+            operand: operand.into(),
+            contact_kind: kind,
+        }
+    }
+
+    fn coil(id: &str, operand: &str, kind: CoilKind) -> LdNode {
+        LdNode::Coil {
+            id: id.into(),
+            operand: operand.into(),
+            coil_kind: kind,
+        }
+    }
+
+    fn rung(number: usize, items: Vec<LdNode>) -> Rung {
+        Rung {
+            number,
+            comment: Some("doc".into()),
+            raw_text: None,
+            root: LdNode::Series { items },
+        }
+    }
+
+    const M9_RULES: &[&str] = &["PLC013", "PLC014", "PLC015", "PLC016", "PLC017", "PLC018"];
+
+    fn m9_findings(report: &LintReport) -> Vec<&LintFinding> {
+        report
+            .findings
+            .iter()
+            .filter(|f| M9_RULES.contains(&f.rule.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn plc013_flags_case_insensitive_local_shadowing_only() {
+        let mut p = project_with(vec![pou(
+            "Main",
+            PouKind::Program,
+            vec![
+                tag("motor", "BOOL", VarScope::Local, Some("x")),
+                tag("SPEED", "INT", VarScope::Input, Some("x")),
+                tag("Level", "INT", VarScope::External, Some("x")),
+                tag("Other", "INT", VarScope::Local, Some("x")),
+            ],
+            PouBody::StructuredText("motor := SPEED > Level;".into()),
+        )]);
+        p.global_tags = vec![
+            tag("Motor", "BOOL", VarScope::Global, Some("g")),
+            tag("Speed", "INT", VarScope::Global, Some("g")),
+            tag("Level", "INT", VarScope::Global, Some("g")),
+        ];
+        let report = lint_project(&p);
+        let hits = rule_findings(&report, "PLC013");
+        let locations: Vec<&str> = hits.iter().map(|f| f.location.as_str()).collect();
+        assert_eq!(locations, vec!["Main:motor", "Main:SPEED"], "{hits:#?}");
+        assert!(hits.iter().all(|f| f.severity == Severity::Warning));
+        assert!(
+            hits[0].message.contains("'Motor'") && hits[0].message.contains("case-insensitive")
+        );
+
+        // Exact-case shadowing is reported too, without the case note.
+        let mut exact = p.clone();
+        exact.pous[0].variables = vec![tag("Motor", "BOOL", VarScope::Local, Some("x"))];
+        let hits = lint_project(&exact);
+        let hits = rule_findings(&hits, "PLC013");
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].message.contains("case-insensitive"));
+
+        // No globals: nothing to shadow.
+        p.global_tags.clear();
+        assert!(rule_findings(&lint_project(&p), "PLC013").is_empty());
+    }
+
+    #[test]
+    fn plc014_flags_reserved_type_and_meaningless_names() {
+        let mut p = project_with(vec![
+            pou(
+                "Info",
+                PouKind::Program,
+                vec![
+                    tag("int", "INT", VarScope::Local, Some("x")),
+                    tag("Then", "BOOL", VarScope::Local, Some("x")),
+                    tag("str", "STRING", VarScope::Local, Some("x")),
+                    tag("TempSensor", "REAL", VarScope::Local, Some("x")),
+                    tag("Data", "INT", VarScope::External, Some("x")),
+                ],
+                PouBody::StructuredText("TempSensor := 1.0;".into()),
+            ),
+            pou(
+                "MotorCtrl",
+                PouKind::Program,
+                vec![tag("MotorSpeed", "INT", VarScope::Local, Some("x"))],
+                PouBody::StructuredText("MotorSpeed := 0;".into()),
+            ),
+        ]);
+        p.global_tags = vec![
+            tag("Temp", "REAL", VarScope::Global, Some("g")),
+            tag("Data", "INT", VarScope::Global, Some("g")),
+        ];
+        p.data_types.push(plc_ir::DataTypeDef {
+            name: "Word".into(),
+            base_type: "STRUCT".into(),
+            fields: vec![tag("buf", "INT", VarScope::Local, None)],
+            comment: None,
+        });
+        let report = lint_project(&p);
+        let hits = rule_findings(&report, "PLC014");
+        let locations: Vec<&str> = hits.iter().map(|f| f.location.as_str()).collect();
+        assert_eq!(
+            locations,
+            vec![
+                "Info",
+                "Info:int",
+                "Info:Then",
+                "Info:str",
+                "<global>:Temp",
+                "<global>:Data",
+                "<global>:Word",
+                "<global>:Word.buf",
+            ],
+            "{hits:#?}"
+        );
+        assert!(hits.iter().all(|f| f.severity == Severity::Warning));
+        assert!(hits[1].message.contains("standard data type"));
+        assert!(hits[2].message.contains("reserved keyword"));
+        assert!(hits[3].message.contains("meaningless"));
+    }
+
+    #[test]
+    fn plc015_flags_magic_numbers_with_constant_and_unit_exemptions() {
+        let src = "VAR CONSTANT\n    MAX_SPEED : INT := 1500;\nEND_VAR\nVAR\n    arr : ARRAY[1..10] OF INT;\n    k : INT := 42;\nEND_VAR\nx := 0; y := 1; z := -1; a := 0.0; b := 1.0; c := INT#1; d := 16#0; e := -0.0;\nIF speed > 1500 THEN m := -5; END_IF;\nCASE s OF 2: q := TRUE; 3..4: q := FALSE; END_CASE;\nw := status.3; t := T#5s; u := Motor2;\n(* 99 in comment *) msg := 'id 77';\nr := a - 3;";
+        let report = lint_project(&st_project(src, vec![]));
+        let hits = rule_findings(&report, "PLC015");
+        let got: Vec<(&str, bool)> = hits
+            .iter()
+            .map(|f| (f.location.as_str(), f.severity == Severity::Info))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Main:line6", true),
+                ("Main:line9", true),
+                ("Main:line9", true),
+                ("Main:line13", true),
+            ],
+            "{hits:#?}"
+        );
+        assert!(hits[0].message.contains("`42`"));
+        assert!(hits[1].message.contains("`1500`"));
+        assert!(hits[2].message.contains("`-5`"));
+        assert!(hits[3].message.contains("`3`") && !hits[3].message.contains("`-3`"));
+
+        // Exempt literals only (0 / 1 / -1 / 0.0 / 1.0 and typed/based forms).
+        let clean = lint_project(&st_project(
+            "x := 0; y := 1; z := -1; a := 0.0; b := 1.0; c := -1.0; d := INT#0; e := 2#1;",
+            vec![],
+        ));
+        assert!(rule_findings(&clean, "PLC015").is_empty());
+        // Other literal forms are not exempt.
+        let based = lint_project(&st_project("x := 16#FF; y := 1E3; z := REAL#2.5;", vec![]));
+        assert_eq!(rule_findings(&based, "PLC015").len(), 3);
+    }
+
+    #[test]
+    fn plc016_flags_instruction_list_pous_only() {
+        let report = lint_project(&project_with(vec![
+            pou(
+                "Legacy",
+                PouKind::Program,
+                vec![],
+                PouBody::InstructionList("LD a\nST b".into()),
+            ),
+            pou(
+                "Modern",
+                PouKind::Program,
+                vec![],
+                PouBody::StructuredText("b := a;".into()),
+            ),
+        ]));
+        let hits = rule_findings(&report, "PLC016");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].location, "Legacy");
+        assert_eq!(hits[0].severity, Severity::Info);
+    }
+
+    #[test]
+    fn plc017_flags_repeated_stateful_instance_calls_in_st_ld_fbd() {
+        // ST: declared instances, case-insensitive calls, comments ignored, member reads ignored.
+        let vars = vec![
+            tag("tmr", "TON", VarScope::Local, Some("x")),
+            tag("cnt", "ctu", VarScope::Local, Some("x")),
+            tag("edge", "R_TRIG", VarScope::Local, Some("x")),
+        ];
+        let src = "tmr(IN := a, PT := T#1s);\nTMR(IN := b);\ncnt(CU := a);\n(* tmr(IN := c); *)\nx := tmr.Q;\nedge(CLK := a);\nedge(CLK := b);";
+        let report = lint_project(&st_project(src, vars));
+        let hits = rule_findings(&report, "PLC017");
+        assert_eq!(hits.len(), 1, "{hits:#?}");
+        assert_eq!(hits[0].location, "Main:tmr");
+        assert_eq!(hits[0].severity, Severity::Warning);
+        assert!(hits[0].message.contains("TON") && hits[0].message.contains("line 1, line 2"));
+
+        // LD: three TON calls on T1 (undeclared, typed by the block), one CTU call.
+        let ld = project_with(vec![pou(
+            "Lad",
+            PouKind::Program,
+            vec![],
+            PouBody::Ladder(vec![
+                rung(0, vec![block("b0", "TON", "T1")]),
+                rung(1, vec![block("b1", "CTU", "C1")]),
+                rung(2, vec![block("b2", "ton", "T1")]),
+                rung(3, vec![block("b3", "TON", "t1")]),
+            ]),
+        )]);
+        let report = lint_project(&ld);
+        let hits = rule_findings(&report, "PLC017");
+        assert_eq!(hits.len(), 1, "{hits:#?}");
+        assert!(
+            hits[0].message.contains("3 times")
+                && hits[0].message.contains("rung 0, rung 2, rung 3")
+        );
+
+        // FBD: named instance twice -> hit; anonymous blocks (label == type) ignored.
+        let fbd_node = |id: &str, label: &str| FbdNode {
+            id: id.into(),
+            kind: FbdNodeKind::Block,
+            label: label.into(),
+            type_name: Some("TOF".into()),
+        };
+        let fbd = project_with(vec![pou(
+            "Fbd",
+            PouKind::Program,
+            vec![],
+            PouBody::Fbd(FbdGraph {
+                nodes: vec![
+                    fbd_node("1", "OffDelay"),
+                    fbd_node("2", "OffDelay"),
+                    fbd_node("3", "TOF"),
+                    fbd_node("4", "TOF"),
+                ],
+                edges: vec![],
+            }),
+        )]);
+        let report = lint_project(&fbd);
+        let hits = rule_findings(&report, "PLC017");
+        assert_eq!(hits.len(), 1, "{hits:#?}");
+        assert_eq!(hits[0].location, "Fbd:OffDelay");
+
+        // Single calls of each instance: no finding.
+        let once = lint_project(&st_project(
+            "tmr(IN := a);\nx := tmr.Q;",
+            vec![tag("tmr", "TP", VarScope::Local, Some("x"))],
+        ));
+        assert!(rule_findings(&once, "PLC017").is_empty());
+    }
+
+    #[test]
+    fn m9_rules_are_silent_on_empty_and_clean_pous() {
+        let p = project_with(vec![
+            pou("Empty", PouKind::Program, vec![], PouBody::Empty),
+            pou("NoRungs", PouKind::Program, vec![], PouBody::Ladder(vec![])),
+            pou(
+                "Blank",
+                PouKind::Program,
+                vec![],
+                PouBody::StructuredText(String::new()),
+            ),
+        ]);
+        for profile in [NamingProfile::None, NamingProfile::PlcOpen] {
+            let report = lint_project_with_profile(&p, profile);
+            assert!(m9_findings(&report).is_empty(), "{profile}: {report:#?}");
+        }
+    }
+
+    #[test]
+    fn naming_profile_none_matches_lint_project() {
+        let p = project_with(vec![pou(
+            "motor_ctrl",
+            PouKind::Program,
+            vec![tag("Bad_Name", "BOOL", VarScope::Local, None)],
+            PouBody::StructuredText("Bad_Name := TRUE;".into()),
+        )]);
+        let plain = lint_project(&p);
+        assert_eq!(plain, lint_project_with_profile(&p, NamingProfile::None));
+        assert!(rule_findings(&plain, "PLC018").is_empty());
+        assert_eq!(NamingProfile::default(), NamingProfile::None);
+    }
+
+    #[test]
+    fn naming_profile_plcopen_checks_pascal_camel_and_constants() {
+        let mut p = project_with(vec![
+            pou(
+                "MotorCtrl",
+                PouKind::Program,
+                vec![
+                    tag("startBtn", "BOOL", VarScope::Input, Some("x")),
+                    tag("StopBtn", "BOOL", VarScope::Input, Some("x")),
+                    tag("MAX_SPEED", "INT", VarScope::Constant, Some("x")),
+                    tag("maxLevel", "INT", VarScope::Constant, Some("x")),
+                    tag("Ext_Tag", "BOOL", VarScope::External, Some("x")),
+                ],
+                PouBody::StructuredText("x := startBtn AND StopBtn;".into()),
+            ),
+            pou(
+                "motor_helper",
+                PouKind::Function,
+                vec![],
+                PouBody::StructuredText("y := 0;".into()),
+            ),
+        ]);
+        p.global_tags = vec![
+            tag("lineSpeed", "INT", VarScope::Global, Some("g")),
+            tag("Line_Speed2", "INT", VarScope::Global, Some("g")),
+        ];
+        p.data_types.push(plc_ir::DataTypeDef {
+            name: "motorData".into(),
+            base_type: "STRUCT".into(),
+            fields: vec![],
+            comment: None,
+        });
+        let report = lint_project_with_profile(&p, NamingProfile::PlcOpen);
+        let hits = rule_findings(&report, "PLC018");
+        let locations: Vec<&str> = hits.iter().map(|f| f.location.as_str()).collect();
+        assert_eq!(
+            locations,
+            vec![
+                "<global>:motorData",
+                "<global>:Line_Speed2",
+                "MotorCtrl:StopBtn",
+                "MotorCtrl:maxLevel",
+                "motor_helper",
+            ],
+            "{hits:#?}"
+        );
+        assert!(hits.iter().all(|f| f.severity == Severity::Info));
+        assert!(hits[3].message.contains("UPPER_SNAKE_CASE"));
+        assert!(hits[0].message.contains("plc_open"));
+        // Counts include the new info findings.
+        assert_eq!(
+            report.info_count,
+            report
+                .findings
+                .iter()
+                .filter(|f| f.severity == Severity::Info)
+                .count()
+        );
+        assert!(report.info_count > lint_project(&p).info_count);
+    }
+
+    #[test]
+    fn naming_profile_twincat_checks_prefixes_and_hungarian_notation() {
+        let mut p = project_with(vec![
+            pou(
+                "PRG_Main",
+                PouKind::Program,
+                vec![
+                    tag("bStart", "BOOL", VarScope::Local, Some("x")),
+                    tag("nCount", "DINT", VarScope::Local, Some("x")),
+                    tag("fbTimer", "TON", VarScope::Local, Some("x")),
+                    tag("sName", "STRING(80)", VarScope::Local, Some("x")),
+                    tag("aValues", "ARRAY[1..3] OF INT", VarScope::Local, Some("x")),
+                    tag("stMotor", "ST_Motor", VarScope::Local, Some("x")),
+                    tag("MAX_SPEED", "INT", VarScope::Constant, Some("x")),
+                    tag("start", "BOOL", VarScope::Local, Some("x")),
+                    tag("fSpeed", "INT", VarScope::Local, Some("x")),
+                    tag("custom", "MyType", VarScope::Local, Some("x")),
+                ],
+                PouBody::StructuredText("fbTimer(IN := bStart);".into()),
+            ),
+            pou(
+                "FB_Motor",
+                PouKind::FunctionBlock,
+                vec![],
+                PouBody::StructuredText("x := 0;".into()),
+            ),
+            pou(
+                "Motor",
+                PouKind::FunctionBlock,
+                vec![],
+                PouBody::StructuredText("x := 0;".into()),
+            ),
+            pou(
+                "F_Scale",
+                PouKind::Function,
+                vec![],
+                PouBody::StructuredText("x := 0;".into()),
+            ),
+        ]);
+        for (name, base) in [("ST_Motor", "STRUCT"), ("E_Mode", "ENUM"), ("Mode", "ENUM")] {
+            p.data_types.push(plc_ir::DataTypeDef {
+                name: name.into(),
+                base_type: base.into(),
+                fields: vec![],
+                comment: None,
+            });
+        }
+        p.global_tags = vec![tag("gbReady", "BOOL", VarScope::Global, Some("g"))];
+        let report = lint_project_with_profile(&p, NamingProfile::TwinCat);
+        let hits = rule_findings(&report, "PLC018");
+        let locations: Vec<&str> = hits.iter().map(|f| f.location.as_str()).collect();
+        assert_eq!(
+            locations,
+            vec![
+                "<global>:Mode",
+                "<global>:gbReady",
+                "PRG_Main:start",
+                "PRG_Main:fSpeed",
+                "PRG_Main:custom",
+                "Motor",
+            ],
+            "{hits:#?}"
+        );
+        assert!(hits[0].message.contains("`E_`"));
+        assert!(hits[3].message.contains("`n`"));
+        assert!(hits[5].message.contains("`FB_`"));
+    }
+
+    #[test]
+    fn naming_profile_parses_and_serializes() {
+        assert_eq!(
+            "PLCopen".parse::<NamingProfile>(),
+            Ok(NamingProfile::PlcOpen)
+        );
+        assert_eq!(
+            "plc_open".parse::<NamingProfile>(),
+            Ok(NamingProfile::PlcOpen)
+        );
+        assert_eq!(
+            "twin-cat".parse::<NamingProfile>(),
+            Ok(NamingProfile::TwinCat)
+        );
+        assert_eq!(" NONE ".parse::<NamingProfile>(), Ok(NamingProfile::None));
+        assert!("codesys".parse::<NamingProfile>().is_err());
+        assert_eq!(
+            serde_json::to_string(&NamingProfile::TwinCat).unwrap(),
+            "\"twin_cat\""
+        );
+        assert_eq!(
+            serde_json::from_str::<NamingProfile>("\"plc_open\"").unwrap(),
+            NamingProfile::PlcOpen
+        );
+        assert_eq!(NamingProfile::PlcOpen.to_string(), "plc_open");
+    }
+
+    /// Parenthesis depth check that ignores `;` comments and `|quoted|` symbols.
+    fn smt_parens_balanced(src: &str) -> bool {
+        let mut depth: i64 = 0;
+        let mut in_comment = false;
+        let mut in_quote = false;
+        for c in src.chars() {
+            match c {
+                '\n' if in_comment => in_comment = false,
+                _ if in_comment => {}
+                '|' => in_quote = !in_quote,
+                _ if in_quote => {}
+                ';' => in_comment = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        depth == 0 && !in_quote
+    }
+
+    fn smt_lad_pou() -> Pou {
+        pou(
+            "Main",
+            PouKind::Program,
+            vec![tag("Speed", "INT", VarScope::Local, None)],
+            PouBody::Ladder(vec![
+                rung(
+                    0,
+                    vec![
+                        LdNode::Parallel {
+                            branches: vec![
+                                contact("c1", "Start_PB", ContactKind::Normal),
+                                contact("c2", "Motor_Run", ContactKind::Normal),
+                            ],
+                        },
+                        contact("c3", "Stop_PB", ContactKind::Negated),
+                        coil("q1", "Motor_Run", CoilKind::Normal),
+                    ],
+                ),
+                rung(
+                    1,
+                    vec![
+                        contact("c4", "Jog", ContactKind::RisingEdge),
+                        coil("q2", "motor_run", CoilKind::Normal),
+                    ],
+                ),
+                rung(
+                    2,
+                    vec![
+                        contact("c5", "Fault", ContactKind::Normal),
+                        coil("q3", "Alarm", CoilKind::Set),
+                    ],
+                ),
+                rung(
+                    3,
+                    vec![
+                        contact("c6", "Ack", ContactKind::Normal),
+                        coil("q4", "Alarm", CoilKind::Reset),
+                        coil("q5", "Arr[3]", CoilKind::Negated),
+                    ],
+                ),
+                rung(
+                    4,
+                    vec![
+                        contact("c7", "Speed", ContactKind::Normal),
+                        LdNode::Block {
+                            id: "t1".into(),
+                            name: "TON".into(),
+                            instance: Some("Tmr".into()),
+                            inputs: vec![plc_ir::PinBinding {
+                                pin: "PT".into(),
+                                operand: "T#5s".into(),
+                            }],
+                            outputs: vec![plc_ir::PinBinding {
+                                pin: "Q".into(),
+                                operand: "Done".into(),
+                            }],
+                        },
+                        coil("q6", "Lamp", CoilKind::Normal),
+                    ],
+                ),
+                rung(5, vec![contact("c8", "Done", ContactKind::Normal)]),
+            ]),
+        )
+    }
+
+    #[test]
+    fn smtlib_export_builds_balanced_single_scan_transition() {
+        let smt = export_ld_smtlib_skeleton(&smt_lad_pou());
+        assert!(smt_parens_balanced(&smt), "{smt}");
+        for needle in [
+            "(set-logic QF_UF)",
+            "(declare-const Start_PB Bool)",
+            "(declare-const Stop_PB Bool)",
+            "(declare-const Motor_Run Bool)",
+            "(declare-const Motor_Run@next Bool)",
+            "(declare-const Jog@prev Bool)",
+            // seal-in rung: (Start OR Motor) AND NOT Stop
+            "(assert (= Motor_Run@r0.1 (and (or Start_PB Motor_Run) (not Stop_PB))))",
+            // rung 1 writes the same coil (case-insensitive merge), rising edge on Jog
+            "(assert (= Motor_Run@r1.2 (and Jog (not Jog@prev))))",
+            // latch / unlatch chain uses SSA versions
+            "(assert (= Alarm@r2.1 (or Alarm Fault)))",
+            "(assert (= Alarm@r3.2 (and Alarm@r2.1 (not Ack))))",
+            "(assert (= |Arr[3]@r3.1| (not Ack)))",
+            "(assert (= Motor_Run@next Motor_Run@r1.2))",
+            "(assert (= Alarm@next Alarm@r3.2))",
+            // unsupported FB: commented and havoc'd
+            "; unsupported FB/function block 'TON' instance 'Tmr'",
+            "(declare-const Done@r4.1 Bool) ; havoc: TON.Q => Done",
+            "(assert (= Lamp@r4.1 t1@blk.r4))",
+            "'Speed' is declared as INT",
+            // double coil query
+            "(assert (distinct Motor_Run@r0.1 Motor_Run@r1.2))",
+            "; ---- safety property template",
+        ] {
+            assert!(smt.contains(needle), "missing `{needle}` in:\n{smt}");
+        }
+        // Signals driven by a coil or a Bool FB output pin are state; pure reads are inputs.
+        assert!(smt.contains("(declare-const Done Bool)\n(declare-const Done@next Bool)"));
+        assert!(!smt.contains("Start_PB@next") && !smt.contains("Speed@next"));
+        assert!(!smt.contains("(declare-const motor_run"));
+        assert_eq!(smt.matches("\n(push 1)\n").count(), 1);
+        assert_eq!(smt.matches("\n(pop 1)\n").count(), 1);
+        assert_eq!(smt.matches("\n(check-sat)\n").count(), 2);
+        // Every symbol is declared before it is used in an assertion.
+        let declared_at = smt.find("(declare-const Alarm@r2.1 Bool)").unwrap();
+        let used_at = smt.find("(assert (= Alarm@r2.1").unwrap();
+        assert!(declared_at < used_at);
+
+        let bare = export_ld_smtlib_skeleton_with(
+            &smt_lad_pou(),
+            &SmtExportOptions {
+                double_coil_checks: false,
+                safety_template: false,
+            },
+        );
+        assert!(smt_parens_balanced(&bare));
+        assert!(!bare.contains("(push 1)") && !bare.contains("safety property"));
+    }
+
+    #[test]
+    fn smtlib_export_handles_empty_and_non_ladder_pous() {
+        let empty = export_ld_smtlib_skeleton(&pou(
+            "NoRungs",
+            PouKind::Program,
+            vec![],
+            PouBody::Ladder(vec![]),
+        ));
+        assert!(smt_parens_balanced(&empty), "{empty}");
+        assert!(empty.contains("(check-sat)") && !empty.contains("declare-const"));
+        assert!(empty.contains("; (assert false)"));
+
+        for body in [PouBody::Empty, PouBody::StructuredText("x := y;".into())] {
+            let smt = export_ld_smtlib_skeleton(&pou("Other", PouKind::Program, vec![], body));
+            assert!(smt_parens_balanced(&smt), "{smt}");
+            assert!(smt.contains("; unsupported: POU body is"));
+            assert!(smt.contains("(set-logic QF_UF)") && smt.contains("(check-sat)"));
+            assert!(!smt.contains("declare-const"));
+        }
+
+        // Pathological names are quoted or sanitized into valid symbols.
+        assert_eq!(smt::sym("Motor_Run"), "Motor_Run");
+        assert_eq!(smt::sym("Arr[3]"), "|Arr[3]|");
+        assert_eq!(smt::sym("not"), "|not|");
+        assert_eq!(smt::sym("1abc"), "|1abc|");
+        assert_eq!(smt::sym("a|b"), "a_b");
+        assert!(smt_parens_balanced("(a |)(| b) ; ((\n(c)"));
+        assert!(!smt_parens_balanced("((a)"));
     }
 }
