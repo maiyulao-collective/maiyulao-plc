@@ -6,7 +6,10 @@ use plc_io::{export_plcopen_xml, load_project};
 use plc_ir::{Project, Severity};
 use plc_lint::{diff_projects, lint_project};
 use plc_render::{rasterize_svg_to_png, render_pou};
-use plc_sim::probe_ironplc;
+use plc_sim::{
+    export_project_st_with_warnings, probe_ironplc, run_ld_scenario, verify_st_with_ironplc,
+    IronPlcVerifyResult, Scenario, ScenarioReport, StExport,
+};
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::{schemars, tool, tool_router, ServiceExt};
 use serde::{Deserialize, Serialize};
@@ -57,6 +60,23 @@ enum Commands {
     Diff { before: PathBuf, after: PathBuf },
     /// Honestly probe host for optional external IronPLC CLI binaries.
     SimProbe,
+    /// Export a PLC file as IEC 61131-3 Structured Text (LD lowered deterministically;
+    /// unsupported bodies become TODO comments and are listed as warnings).
+    ExportSt {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Also run a real local `ironplcc check` on the exported ST (exit 1 when it fails;
+        /// reports `available: false` when IronPLC is not installed).
+        #[arg(long)]
+        verify_ironplc: bool,
+    },
+    /// Run a multi-scan Ladder stimulus scenario (JSON) and exit 1 when an expectation fails.
+    SimRun {
+        input: PathBuf,
+        #[arg(long)]
+        scenario: PathBuf,
+    },
     /// Run official rmcp stdio MCP server for AI agents.
     Mcp,
 }
@@ -191,6 +211,50 @@ fn render_to_dir(
     Ok(reports)
 }
 
+fn load_scenario_file(path: &Path) -> Result<Scenario> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("failed to read scenario {}", path.display()))?;
+    Scenario::from_json(&text)
+        .with_context(|| format!("invalid scenario JSON in {}", path.display()))
+}
+
+fn simulate_scenario(project_path: &Path, scenario: &Scenario) -> Result<ScenarioReport> {
+    let proj = load_project(project_path)
+        .with_context(|| format!("failed to load {}", project_path.display()))?;
+    Ok(run_ld_scenario(&proj, scenario)?)
+}
+
+/// Exit code for `sim-run`: 0 when every expectation held, 1 otherwise.
+fn scenario_exit_code(report: &ScenarioReport) -> u8 {
+    if report.passed {
+        0
+    } else {
+        1
+    }
+}
+
+/// Exit code for `export-st`: 1 only when a real IronPLC check ran and failed.
+fn export_exit_code(verify: Option<&IronPlcVerifyResult>) -> u8 {
+    match verify.and_then(|v| v.passed) {
+        Some(false) => 1,
+        _ => 0,
+    }
+}
+
+fn export_st_report(
+    export: &StExport,
+    output: Option<&Path>,
+    verify: Option<&IronPlcVerifyResult>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "output": output.map(|p| p.display().to_string()),
+        "warning_count": export.warnings.len(),
+        "warnings": export.warnings,
+        "ironplc": verify,
+    })
+}
+
 #[derive(Debug, Default)]
 struct PlcMcpServer;
 
@@ -220,6 +284,27 @@ struct ConvertParam {
     output: String,
     #[serde(default = "default_json_fmt")]
     to: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ExportStParam {
+    /// Input PLC file (IR JSON / PLCopen XML / L5X / ST / TwinCAT).
+    input: String,
+    /// Optional output `.st` path; when omitted the ST source is returned inline as `source`.
+    output: Option<String>,
+    /// Also run a real local `ironplcc check` (reports `available: false` when not installed).
+    #[serde(default)]
+    verify_ironplc: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SimRunParam {
+    /// Input PLC file containing the Ladder POU.
+    input: String,
+    /// Scenario JSON file (`{pou, initial, scans: [{inputs, expect}]}`); wins over `scenario`.
+    scenario_path: Option<String>,
+    /// Inline scenario object, used when `scenario_path` is omitted.
+    scenario: Option<serde_json::Value>,
 }
 
 fn default_json_fmt() -> String {
@@ -315,6 +400,55 @@ impl PlcMcpServer {
             .map(Json)
             .map_err(|e| e.to_string())
     }
+
+    #[tool(
+        name = "plc_export_st",
+        description = "Export a PLC file as IEC 61131-3 Structured Text (LD lowered to assignments, unsupported FBD/SFC/IL/blocks become TODO comments plus warnings), optionally checked by a real local ironplcc"
+    )]
+    fn plc_export_st(
+        &self,
+        Parameters(p): Parameters<ExportStParam>,
+    ) -> Result<Json<serde_json::Value>, String> {
+        let proj = load_project(Path::new(&p.input)).map_err(|e| e.to_string())?;
+        let export = export_project_st_with_warnings(&proj);
+        let verify = p
+            .verify_ironplc
+            .then(|| verify_st_with_ironplc(&export.source));
+        if let Some(out) = &p.output {
+            fs::write(out, &export.source).map_err(|e| e.to_string())?;
+        }
+        let mut report =
+            export_st_report(&export, p.output.as_deref().map(Path::new), verify.as_ref());
+        if p.output.is_none() {
+            if let Some(obj) = report.as_object_mut() {
+                obj.insert("source".into(), serde_json::Value::String(export.source));
+            }
+        }
+        Ok(Json(report))
+    }
+
+    #[tool(
+        name = "plc_sim_run",
+        description = "Run a multi-scan Boolean Ladder stimulus scenario (inputs per scan, expected tags, real rising/falling edge memory) and return pass/fail, first failing scan, mismatches and per-scan traces"
+    )]
+    fn plc_sim_run(
+        &self,
+        Parameters(p): Parameters<SimRunParam>,
+    ) -> Result<Json<serde_json::Value>, String> {
+        let scenario = match (&p.scenario_path, p.scenario) {
+            (Some(path), _) => load_scenario_file(Path::new(path)).map_err(|e| format!("{e:#}"))?,
+            (None, Some(value)) => serde_json::from_value::<Scenario>(value)
+                .map_err(|e| format!("invalid scenario: {e}"))?,
+            (None, None) => {
+                return Err("either scenario_path or scenario must be provided".to_string())
+            }
+        };
+        let report =
+            simulate_scenario(Path::new(&p.input), &scenario).map_err(|e| format!("{e:#}"))?;
+        serde_json::to_value(report)
+            .map(Json)
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[tokio::main]
@@ -403,6 +537,36 @@ async fn run() -> Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&probe_ironplc())?);
             Ok(ExitCode::SUCCESS)
         }
+        Commands::ExportSt {
+            input,
+            output,
+            verify_ironplc,
+        } => {
+            let proj = load_project(&input)
+                .with_context(|| format!("failed to load {}", input.display()))?;
+            let export = export_project_st_with_warnings(&proj);
+            let verify = verify_ironplc.then(|| verify_st_with_ironplc(&export.source));
+            match &output {
+                Some(path) => {
+                    fs::write(path, &export.source)
+                        .with_context(|| format!("failed to write {}", path.display()))?;
+                    let report = export_st_report(&export, Some(path.as_path()), verify.as_ref());
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                None => {
+                    print!("{}", export.source);
+                    let report = export_st_report(&export, None, verify.as_ref());
+                    eprintln!("{}", serde_json::to_string_pretty(&report)?);
+                }
+            }
+            Ok(ExitCode::from(export_exit_code(verify.as_ref())))
+        }
+        Commands::SimRun { input, scenario } => {
+            let scenario = load_scenario_file(&scenario)?;
+            let report = simulate_scenario(&input, &scenario)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(ExitCode::from(scenario_exit_code(&report)))
+        }
         Commands::Mcp => {
             let server = PlcMcpServer;
             let service = server
@@ -412,5 +576,155 @@ async fn run() -> Result<ExitCode> {
             service.waiting().await.context("MCP server task error")?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plc_ir::SourceFormat;
+    use plc_ir::{CoilKind, ContactKind, LdNode, Pou, PouBody, PouKind, PouLanguage, Rung};
+
+    fn seal_in_project() -> Project {
+        let mut proj = Project::new("Motor", SourceFormat::IrJson);
+        proj.pous.push(Pou {
+            name: "Main".into(),
+            kind: PouKind::Program,
+            language: PouLanguage::Ld,
+            return_type: None,
+            variables: Vec::new(),
+            body: PouBody::Ladder(vec![Rung {
+                number: 0,
+                comment: None,
+                raw_text: None,
+                root: LdNode::Series {
+                    items: vec![
+                        LdNode::Parallel {
+                            branches: vec![
+                                LdNode::Contact {
+                                    id: "c1".into(),
+                                    operand: "Start".into(),
+                                    contact_kind: ContactKind::Normal,
+                                },
+                                LdNode::Contact {
+                                    id: "c2".into(),
+                                    operand: "Motor".into(),
+                                    contact_kind: ContactKind::Normal,
+                                },
+                            ],
+                        },
+                        LdNode::Contact {
+                            id: "c3".into(),
+                            operand: "Stop".into(),
+                            contact_kind: ContactKind::Negated,
+                        },
+                        LdNode::Coil {
+                            id: "q1".into(),
+                            operand: "Motor".into(),
+                            coil_kind: CoilKind::Normal,
+                        },
+                    ],
+                },
+            }]),
+            span: None,
+        });
+        proj
+    }
+
+    fn write_project(dir: &Path) -> PathBuf {
+        let path = dir.join("motor.json");
+        fs::write(&path, seal_in_project().to_canonical_json().unwrap()).unwrap();
+        path
+    }
+
+    fn write_scenario(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("scenario.json");
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn sim_run_passing_scenario_exits_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = write_project(dir.path());
+        let scenario = write_scenario(
+            dir.path(),
+            r#"{"pou":"Main","initial":{"Stop":false},"scans":[
+                {"inputs":{"Start":true},"expect":{"Motor":true}},
+                {"inputs":{"Start":false},"expect":{"Motor":true}},
+                {"inputs":{"Stop":true},"expect":{"Motor":false}}
+            ]}"#,
+        );
+        let sc = load_scenario_file(&scenario).unwrap();
+        let report = simulate_scenario(&project, &sc).unwrap();
+        assert!(report.passed, "{report:?}");
+        assert_eq!(scenario_exit_code(&report), 0);
+    }
+
+    #[test]
+    fn sim_run_failing_scenario_exits_one_with_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = write_project(dir.path());
+        let scenario = write_scenario(
+            dir.path(),
+            r#"{"pou":"Main","scans":[
+                {"inputs":{"Start":true},"expect":{"Motor":true}},
+                {"inputs":{"Start":false,"Stop":true},"expect":{"Motor":true}}
+            ]}"#,
+        );
+        let sc = load_scenario_file(&scenario).unwrap();
+        let report = simulate_scenario(&project, &sc).unwrap();
+        assert_eq!(scenario_exit_code(&report), 1);
+        assert_eq!(report.failed_scan, Some(2));
+        assert_eq!(report.mismatches[0].tag, "Motor");
+    }
+
+    #[test]
+    fn sim_run_errors_are_not_reported_as_assertion_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = write_project(dir.path());
+        let missing_pou = Scenario::from_json(r#"{"pou":"Nope"}"#).unwrap();
+        assert!(simulate_scenario(&project, &missing_pou).is_err());
+        let bad = write_scenario(dir.path(), r#"{"scans":[]}"#);
+        assert!(load_scenario_file(&bad).is_err());
+    }
+
+    #[test]
+    fn export_st_report_and_exit_code() {
+        let export = export_project_st_with_warnings(&seal_in_project());
+        assert!(export
+            .source
+            .contains("Motor := (Start OR Motor) AND NOT Stop;"));
+        let report = export_st_report(&export, Some(Path::new("out.st")), None);
+        assert_eq!(report["output"], "out.st");
+        assert_eq!(report["warning_count"], 0);
+        assert!(report["ironplc"].is_null());
+        assert_eq!(export_exit_code(None), 0);
+        let mut verify = verify_st_with_ironplc(&export.source);
+        if !verify.available {
+            assert_eq!(verify.passed, None);
+            assert_eq!(export_exit_code(Some(&verify)), 0);
+        }
+        verify.passed = Some(false);
+        assert_eq!(export_exit_code(Some(&verify)), 1);
+    }
+
+    #[test]
+    fn cli_parses_new_subcommands() {
+        let cli =
+            Cli::try_parse_from(["maiyulao-plc", "export-st", "in.json", "-o", "out.st"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::ExportSt {
+                output: Some(_),
+                verify_ironplc: false,
+                ..
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["maiyulao-plc", "sim-run", "in.json", "--scenario", "s.json"])
+                .unwrap();
+        assert!(matches!(cli.command, Commands::SimRun { .. }));
+        assert!(Cli::try_parse_from(["maiyulao-plc", "sim-run", "in.json"]).is_err());
     }
 }

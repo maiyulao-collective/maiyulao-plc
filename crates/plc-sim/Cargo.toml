@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Headless Boolean LD single-scan evaluator and external IronPLC (v0.266.0+) CLI adapter."
+description = "Headless Boolean LD evaluator, multi-scan scenario runner, IEC 61131-3 ST exporter and external IronPLC (v0.266.0+) CLI adapter."
 
 [dependencies]
 plc-ir.workspace = true
