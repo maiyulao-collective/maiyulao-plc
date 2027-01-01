@@ -1,0 +1,141 @@
+# GC audit：预防性反膨胀门禁 G9–G12（scripts/ci/verify_bloat_gates.py，基线 scripts/ci/bloat_baseline.json）。
+#
+# * G9  生产代码行数棘轮：新文件 ≤ 1200 行（不含内联 #[cfg(test)]），已冻结大文件只减不增。
+# * G10 jscpd 复制粘贴棘轮：clone 数与重复率不得超过基线（只减不增）。
+# * G11 crate 契约卡（docs/CRATE_CONTRACTS.md）+ cargo-machete 未用依赖棘轮。
+# * G12 内联测试膨胀：新内联 #[cfg(test)] ≤ 400 行，已冻结文件只减不增。
+#
+# 三个检查各自 continue-on-error 跑完，合并成一个 JSON 摘要 artifact，最后一步统一判红。
+# 全部第三方 Action 钉 40 位 commit SHA（与 ci.yml / security.yml 同一 SHA，行尾注释为 tag）；
+# jscpd 走 runner 自带 Node 的 npx 并锁定版本；不编译 Rust（cargo-machete 只做文本扫描）。
+name: GC audit
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "docs/CRATE_CONTRACTS.md"
+      - "scripts/ci/verify_bloat_gates.py"
+      - "scripts/ci/bloat_baseline.json"
+      - ".github/workflows/gc-audit.yml"
+  schedule:
+    - cron: "17 3 * * 1" # 每周一 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gc-audit-${{ github.event.pull_request.number || github.sha || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  JSCPD_VERSION: "5.5.0"
+  CARGO_MACHETE_VERSION: "0.10.1"
+  CI: "true"
+
+jobs:
+  gc-audit:
+    name: gc-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        with:
+          tool: cargo-machete@${{ env.CARGO_MACHETE_VERSION }}
+
+      - name: Bloat gates self-test
+        run: python3 scripts/ci/verify_bloat_gates.py --self-test
+
+      - name: G9 / G11 / G12 (strict ratchet)
+        id: bloat
+        continue-on-error: true
+        run: |
+          mkdir -p gc-audit
+          python3 scripts/ci/verify_bloat_gates.py --strict-ratchet --summary-json gc-audit/bloat.json
+
+      - name: G10 jscpd copy-paste ratchet
+        id: jscpd
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p gc-audit
+          npx --yes "jscpd@${JSCPD_VERSION}" --version
+          npx --yes "jscpd@${JSCPD_VERSION}" crates \
+            --format rust \
+            --min-lines 15 --min-tokens 80 \
+            --ignore "**/tests/**,**/*_tests.rs,**/target/**" \
+            --reporters console,json --output gc-audit/jscpd \
+            --fail-on-empty --no-tips
+          python3 scripts/ci/verify_bloat_gates.py --strict-ratchet \
+            --check-jscpd gc-audit/jscpd/jscpd-report.json --summary-json gc-audit/jscpd.json
+
+      - name: G11 cargo-machete unused dependencies
+        id: machete
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p gc-audit
+          cargo machete --version
+          # exit 0 = clean, 1 = unused deps found (judged against the baseline below), 2 = error.
+          cargo machete --json > gc-audit/machete-raw.json
+          rc=$?
+          cat gc-audit/machete-raw.json
+          if [ "$rc" -ge 2 ]; then echo "::error::cargo-machete failed (exit $rc)"; exit "$rc"; fi
+          python3 scripts/ci/verify_bloat_gates.py --strict-ratchet \
+            --check-machete gc-audit/machete-raw.json --summary-json gc-audit/machete.json
+
+      - name: Merge JSON summary
+        if: always()
+        env:
+          BLOAT: ${{ steps.bloat.outcome }}
+          JSCPD: ${{ steps.jscpd.outcome }}
+          MACHETE: ${{ steps.machete.outcome }}
+          SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          out = pathlib.Path("gc-audit")
+          out.mkdir(exist_ok=True)
+          def load(name):
+              p = out / name
+              return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+          summary = {
+              "schema_version": 1,
+              "commit": os.environ["SHA"],
+              "outcomes": {"g9_g11_g12": os.environ["BLOAT"], "g10_jscpd": os.environ["JSCPD"],
+                           "g11_machete": os.environ["MACHETE"]},
+              "bloat": load("bloat.json"),
+              "jscpd": load("jscpd.json"),
+              "machete": load("machete.json"),
+          }
+          (out / "gc-audit-summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(summary["outcomes"], indent=2))
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gc-audit-summary
+          path: |
+            gc-audit/gc-audit-summary.json
+            gc-audit/jscpd/jscpd-report.json
+            gc-audit/machete-raw.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Fail if any gate failed
+        if: always()
+        env:
+          BLOAT: ${{ steps.bloat.outcome }}
+          JSCPD: ${{ steps.jscpd.outcome }}
+          MACHETE: ${{ steps.machete.outcome }}
+        run: |
+          echo "G9/G11/G12=$BLOAT  G10(jscpd)=$JSCPD  G11(machete)=$MACHETE"
+          test "$BLOAT" = success && test "$JSCPD" = success && test "$MACHETE" = success

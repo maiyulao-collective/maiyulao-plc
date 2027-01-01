@@ -47,3 +47,24 @@ python3 -m unittest discover -s corpus/tests -v
 
 > 若本地使用指定 rustup 工具链，前置 `RUSTUP_TOOLCHAIN=1.98.0`。
 > 本项目许可为 `AGPL-3.0-only`（作者保留商业双许可权利，外部 PR 需签 CLA）；第三方依赖仅允许 `MIT / Apache-2.0 / MPL-2.0 / BSD / Unicode-3.0`（零第三方 GPL/AGPL）。
+
+## 已有权威轮子清单（新增同类函数前必查）
+
+> 写新 helper 前先 `grep` 下表；同类能力只许扩展唯一权威实现，禁止再造第二份。各 crate 边界见 [`docs/CRATE_CONTRACTS.md`](docs/CRATE_CONTRACTS.md)。
+
+| 需求 | 唯一权威实现 |
+|---|---|
+| 写 XML（转义 / 非法字符过滤） | `plc-io` 私有 `xml_out::XmlOut`（+ `is_xml_char`） |
+| 解析前 XML 属性 / `xmlns` 上限守卫 | `plc_io::check_xml_tag_limits` |
+| `ProjIR → SemIR` / `SemIR → ExecIR` | `plc_ir::freeze` / `freeze_incremental` / `plc_ir::lower_to_exec` |
+| PLC 物理地址字节区 / 第 0 拍 | `plc_ir::MemoryArena` / `plc_ir::prescan` |
+| 快照缓存（LRU，键 `SnapshotId`） | `plc_io::SemIrCache` |
+| 有损账本 / 燃料计步 | `plc_ir::LossyLedger` / `plc_ir::FuelBudget` |
+| 沙箱文件路径校验 | `plc_vm::check_save_path` |
+| 厂商 XML 导出（SimaticML / L5X / TwinCAT） | `plc_io::vendor_export::*` |
+| `SemIR → plc.*` 构建代码 | `plc_vm::decompile` |
+| 依赖矩阵 / 八条红线 G1–G8 | `scripts/ci/verify_architecture_gates.py` |
+| 错误码 / MCP 工具只增不减锁 | `scripts/ci/verify_stability_locks.py` |
+| 反膨胀 G9–G12（行数 / 重复 / 契约卡 / 内联测试） | `scripts/ci/verify_bloat_gates.py` |
+
+规则：动 `crates/**` 或新增 crate 的 PR 必须本地跑 `python3 scripts/ci/verify_bloat_gates.py --strict-ratchet` 并通过（`.github/workflows/gc-audit.yml` 会复核，含 jscpd / cargo-machete）。新生产文件 ≤ 1200 行、新内联 `#[cfg(test)]` ≤ 400 行；冻结大文件只减不增，缩了就同 PR 下调 `scripts/ci/bloat_baseline.json`，**严禁上调基线**，超限请拆文件 / 把测试挪到 `tests/` 或 `*_tests.rs`；新增 crate 同 PR 补契约卡。
