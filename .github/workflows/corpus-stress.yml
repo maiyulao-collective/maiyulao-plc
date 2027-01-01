@@ -37,7 +37,8 @@ env:
 
 jobs:
   stress:
-    runs-on: ubuntu-latest
+    # Pin Ubuntu 24.04 (GLIBC 2.39) so the uploaded CLI runs inside Debian 13 (GLIBC 2.41) Sandscale sandboxes.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
