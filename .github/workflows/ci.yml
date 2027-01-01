@@ -36,7 +36,13 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (js-vm)
+        run: cargo clippy -p plc-vm -p plc-cli --all-targets --features js-vm -- -D warnings
       - name: Test
         run: cargo test --workspace
-      - name: Build release CLI
+      - name: Test (js-vm)
+        run: cargo test -p plc-vm -p plc-cli --features js-vm
+      - name: Build release CLI (default, no js-vm)
         run: cargo build --release --bin maiyulao-plc
+      - name: Build release CLI (js-vm enabled)
+        run: cargo build --release --bin maiyulao-plc --features js-vm
