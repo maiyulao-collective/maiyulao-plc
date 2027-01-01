@@ -9,6 +9,7 @@
 2. **三条口径彻底分离**：
    - **`L4_raw`**：原始 `.st` / `.scl` / `.st_archive` 直送 `ironplcc`（**仅作参考基线，不进产品失败率**）。
    - **`L4_export`（产品指标）**：**全部已导入文件**（包括 `.st` 与 `.scl`！）走 `import -> export-st -> ironplcc (+ ironplcvm)`。
+   - **`L4_export_project`（并列报表，不进逐文件漏斗）**：TwinCAT 文件按工程树（最近的 `.plcproj`，否则含 `DUTs`/`GVLs`/`POUs`/`Data types` 的目录）聚合，把各文件的 `export-st` 结果按 `DUT -> GVL -> POU` 作为一个 `ironplcc` 编译单元；首个阻断诊断指向的文件连同导出行号被隔离后重编（`--l4-project-max-isolations`，默认 8），导入/导出失败的文件编译前隔离；`--no-l4-project` 关闭。
    - **硬约束**：`export_never_worse_than_raw` —— 凡是 `L4_raw` 能过语法到达 `checked_no_program` 或更深的文件，`L4_export` 绝不能退回更浅阶段。
 3. **单文件漏斗 + 首因错误码**（禁止按总诊断条数虚标）：
    每个文件只记一个**最深阶段**（`crash < rejected < imported < exported < parse_fail < semantic_fail < checked_no_program_unexpected < checked_no_program_expected < compiled_vm_unavailable < executed`）和一个**首个阻断错误码**。

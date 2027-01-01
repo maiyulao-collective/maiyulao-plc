@@ -7,6 +7,11 @@ Implements the merged AGY + Hark evaluation standard (`docs/TESTING_METHODOLOGY_
   - `L4_export_file`: `import -> export-st -> ironplcc (+ ironplcvm)` for ALL imported files (product metric).
   - Enforces `export_never_worse_than_raw`: flags any `.st`/`.scl` file where `L4_raw` reaches a
     deeper stage than `L4_export_file`.
+  - `L4_export_project` (side-by-side, never merged into the per-file funnel): TwinCAT files are
+    grouped by project tree (nearest `.plcproj`, else the folder holding `DUTs`/`GVLs`/`POUs`),
+    their per-file `export-st` outputs are compiled together as one `ironplcc` unit in
+    `DUT -> GVL -> POU` order; the file a blocking diagnostic points at is isolated (with its
+    exported line) and the rest is recompiled, so one bad file never hides the project.
 - **Single deepest-stage funnel state per file** (`rejected`, `imported`, `exported`,
   `parse_fail`, `semantic_fail`, `checked_no_program_unexpected`, `checked_no_program_expected`,
   `executed`) + **ONE first blocking error code per file** (separate from raw diagnostic counts).
@@ -26,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import math
 import os
@@ -75,6 +81,11 @@ EXT_TO_FORMAT: Dict[str, str] = {
 }
 
 RAW_ST_FORMATS = frozenset({"st", "scl", "st_archive"})
+
+# `L4_export_project`: TwinCAT library elements compiled per project, DUT -> GVL -> POU.
+TWINCAT_KIND_ORDER: Dict[str, int] = {"twincat_tcdut": 0, "twincat_tcgvl": 1, "twincat_tcpou": 2}
+TWINCAT_PROJECT_DIRS = frozenset({"duts", "gvls", "pous", "data types"})
+PROJECT_EXPORT_KEY = "_project_export_st"
 LEDGER_KEYS = ("exact_preserved", "unknown_bagged", "degraded_or_dropped", "source_items_total")
 
 # Monotonic rank for deepest-stage ratchet comparison.
@@ -445,7 +456,7 @@ def stage_st_for_ironplc(src: Path, work: Path) -> Path:
 
 
 def run_ironplc_pipeline(
-    st_path: Path,
+    st_path: Any,
     work: Path,
     prefix: str,
     ironplcc: Path,
@@ -453,12 +464,18 @@ def run_ironplc_pipeline(
     profile: str,
     timeout_s: float,
     expect_program: bool,
+    keep_diag: bool = False,
 ) -> Tuple[Dict[str, Any], float]:
-    """Run compile (+ optional check/run) and return (funnel_record, elapsed_ms)."""
+    """Run compile (+ optional check/run) and return (funnel_record, elapsed_ms).
+
+    `st_path` is one file or a sequence of files; several files are one `ironplcc`
+    compilation unit. `keep_diag` stores the full diagnostic text under `diag`.
+    """
+    sources = [str(st_path)] if isinstance(st_path, (str, Path)) else [str(x) for x in st_path]
     t_ms = 0.0
     iplc = work / f"{prefix}.iplc"
     rc_c, o_c, e_c, to_c, ms_c = run_cmd(
-        [str(ironplcc), "compile", str(st_path), "--output", str(iplc), "--profile", profile],
+        [str(ironplcc), "compile", *sources, "--output", str(iplc), "--profile", profile],
         timeout_s,
     )
     t_ms += ms_c
@@ -468,7 +485,7 @@ def run_ironplc_pipeline(
     if rc_c != 0 or not iplc.is_file():
         if NO_PROGRAM_CODE in diag:
             rc_k, o_k, e_k, to_k, ms_k = run_cmd(
-                [str(ironplcc), "check", str(st_path), "--profile", profile],
+                [str(ironplcc), "check", *sources, "--profile", profile],
                 timeout_s,
             )
             t_ms += ms_k
@@ -488,21 +505,27 @@ def run_ironplc_pipeline(
         first_code = ordered_codes[0] if ordered_codes else "unknown_compile_error"
         unique_codes = sorted(set(ordered_codes))
         if first_code in UPSTREAM_LIMIT_CODES:
-            return {
+            up: Dict[str, Any] = {
                 "stage": "upstream_limit",
                 "status": "upstream_limit",
                 "first_code": first_code,
                 "all_codes": unique_codes[:8],
                 "detail": short_diag(diag),
-            }, t_ms
+            }
+            if keep_diag:
+                up["diag"] = diag[:20000]
+            return up, t_ms
         stage = "parse_fail" if first_code in PARSE_ERROR_CODES else "semantic_fail"
-        return {
+        rec: Dict[str, Any] = {
             "stage": stage,
             "status": "fail",
             "first_code": first_code,
             "all_codes": unique_codes[:8],
             "detail": short_diag(diag),
-        }, t_ms
+        }
+        if keep_diag:
+            rec["diag"] = diag[:20000]
+        return rec, t_ms
 
     if ironplcvm is None:
         return {"stage": "compiled_vm_unavailable", "status": "compiled_vm_unavailable", "first_code": "", "all_codes": []}, t_ms
@@ -536,6 +559,7 @@ def evaluate_one(
     counter_lock: threading.Lock,
     total: int,
     l5_eval: Optional[Callable[[Path, float], CmdResult]] = None,
+    project_export_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(dir=str(tmp_root)) as td:
         work = Path(td)
@@ -648,6 +672,10 @@ def evaluate_one(
             else:
                 rec_e, ms_e = run_ironplc_pipeline(exp_st, work, "exp", ironplcc, ironplcvm, ironplc_profile, timeout_s, expect_prog)
                 res["L4_export"] = rec_e
+                if project_export_dir is not None and fmt in TWINCAT_KIND_ORDER:
+                    kept = project_export_dir / f"{entry_index(entry)}.st"
+                    shutil.copyfile(exp_st, kept)
+                    res[PROJECT_EXPORT_KEY] = str(kept)
                 res["timings_ms"]["L4_export"] = round(ms4e + ms_e, 2)
                 if rec_e.get("outcome") == "timeout":
                     res["timeouts"] += 1
@@ -727,6 +755,236 @@ def evaluate_one(
             if n % 200 == 0 or n == total:
                 print(f"[stress] progress {n}/{total} ({100.0 * n / total:.1f}%)", flush=True)
         return res
+
+
+def entry_index(entry: Dict[str, Any]) -> str:
+    """Stable, filesystem-safe key for one corpus entry."""
+    return hashlib.sha1(str(entry["id"]).encode("utf-8")).hexdigest()[:16]
+
+
+def twincat_project_root(path: Path, stop: Path, cache: Optional[Dict[Path, Tuple[bool, frozenset]]] = None) -> Path:
+    """Project tree of a TwinCAT file: the nearest ancestor (up to `stop`) holding a
+    `.plcproj`, else the nearest one holding a `DUTs` / `GVLs` / `POUs` / `Data types`
+    folder, else the file's own folder. Deterministic; never names a corpus file."""
+    memo = cache if cache is not None else {}
+
+    def listing(d: Path) -> Tuple[bool, frozenset]:
+        if d not in memo:
+            has_proj = False
+            dirs: set = set()
+            try:
+                for child in d.iterdir():
+                    if child.is_dir():
+                        dirs.add(child.name.lower())
+                    elif child.suffix.lower() == ".plcproj":
+                        has_proj = True
+            except OSError:
+                pass
+            memo[d] = (has_proj, frozenset(dirs))
+        return memo[d]
+
+    chain: List[Path] = []
+    cur = path.parent
+    while True:
+        chain.append(cur)
+        if cur == stop or stop not in cur.parents:
+            break
+        cur = cur.parent
+    for d in chain:
+        if listing(d)[0]:
+            return d
+    for d in chain:
+        if listing(d)[1] & TWINCAT_PROJECT_DIRS:
+            return d
+    return path.parent
+
+
+def group_twincat_projects(entries: Sequence[Dict[str, Any]], corpus_dir: Path) -> Dict[str, List[Dict[str, Any]]]:
+    """`{project key: entries}` for every TwinCAT project tree with at least two files."""
+    cache: Dict[Path, Tuple[bool, frozenset]] = {}
+    groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for e in entries:
+        if e["format"] not in TWINCAT_KIND_ORDER:
+            continue
+        root = twincat_project_root(Path(e["path"]), corpus_dir, cache)
+        try:
+            key = root.relative_to(corpus_dir).as_posix() or "."
+        except ValueError:
+            key = root.as_posix()
+        groups[key].append(e)
+    return {
+        k: sorted(v, key=lambda e: (TWINCAT_KIND_ORDER[e["format"]], e["id"]))
+        for k, v in sorted(groups.items())
+        if len(v) >= 2
+    }
+
+
+def blame_diagnostic(diag: str, staged: Dict[str, str]) -> Optional[Tuple[str, int]]:
+    """`(staged file name, line)` of the first location after the first error in `diag`."""
+    start = diag.find("error[")
+    tail = diag[start:] if start >= 0 else diag
+    best: Optional[Tuple[int, str, int]] = None
+    for name in staged:
+        m = re.search(re.escape(name) + r":(\d+)", tail)
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), name, int(m.group(1)))
+    return (best[1], best[2]) if best else None
+
+
+def evaluate_project(
+    key: str,
+    members: Sequence[Dict[str, Any]],
+    by_id: Dict[str, Dict[str, Any]],
+    ironplcc: Path,
+    ironplcvm: Optional[Path],
+    profile: str,
+    timeout_s: float,
+    tmp_root: Path,
+    max_isolations: int,
+) -> Dict[str, Any]:
+    """Compile one TwinCAT project's per-file exports together, isolating blamed files."""
+    t0 = time.perf_counter()
+    files: Dict[str, Dict[str, Any]] = {}
+    staged: Dict[str, str] = {}
+    with tempfile.TemporaryDirectory(dir=str(tmp_root)) as td:
+        work = Path(td)
+        for n, e in enumerate(members):
+            res = by_id[e["id"]]
+            kept = res.get(PROJECT_EXPORT_KEY)
+            if not kept:
+                # Bad-file isolation before compiling: import/export failed on its own.
+                files[e["id"]] = {
+                    "stage": res["L4_export"].get("stage", res.get("funnel_stage", "imported")),
+                    "role": "isolated_before_compile",
+                    "first_code": res["L4_export"].get("first_code", ""),
+                }
+                continue
+            name = f"{TWINCAT_KIND_ORDER[e['format']]}_{n:04d}.st"
+            shutil.copyfile(kept, work / name)
+            staged[name] = e["id"]
+        expect_prog = any(by_id[e["id"]]["L1"].get("has_program") for e in members)
+        rec: Dict[str, Any] = {"stage": "imported", "status": "skipped", "first_code": "", "all_codes": []}
+        isolations = 0
+        elapsed_ms = 0.0
+        compiled: List[str] = []
+        final_blame: Optional[Dict[str, Any]] = None
+        while staged:
+            compiled = sorted(staged)
+            budget = min(max(timeout_s, timeout_s * (1 + len(compiled) / 50.0)), 600.0)
+            rec, ms = run_ironplc_pipeline(
+                [work / n for n in compiled], work, f"proj{isolations}", ironplcc, ironplcvm,
+                profile, budget, expect_prog, keep_diag=True,
+            )
+            elapsed_ms += ms
+            blocked = rec.get("status") in ("fail", "upstream_limit")
+            blame = blame_diagnostic(rec.get("diag", ""), staged) if blocked else None
+            if blame is not None:
+                final_blame = {"id": staged[blame[0]], "export_line": blame[1]}
+            if blame is None or len(staged) < 2 or isolations >= max_isolations:
+                break
+            name, line = blame
+            files[staged.pop(name)] = {
+                "stage": rec["stage"],
+                "role": "isolated_by_diagnostic",
+                "first_code": rec.get("first_code", ""),
+                "export_line": line,
+            }
+            final_blame = None
+            isolations += 1
+        for name in compiled:
+            if name in staged:
+                files[staged[name]] = {"stage": rec["stage"], "role": "compiled", "first_code": rec.get("first_code", "")}
+    out = {
+        "project": key,
+        "files": len(members),
+        "compiled_files": len(compiled) if rec.get("status") != "skipped" else 0,
+        "isolated_files": sum(1 for f in files.values() if f["role"] != "compiled"),
+        "isolations": isolations,
+        "stage": rec.get("stage", "imported"),
+        "status": rec.get("status", "skipped"),
+        "first_code": rec.get("first_code", ""),
+        "detail": rec.get("detail", ""),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "compile_ms": round(elapsed_ms, 2),
+        "timed_out": rec.get("outcome") == "timeout",
+        "file_records": files,
+    }
+    if final_blame is not None:
+        out["blame"] = final_blame
+    return out
+
+
+def run_project_phase(
+    results: List[Dict[str, Any]],
+    entries: Sequence[Dict[str, Any]],
+    corpus_dir: Path,
+    ironplcc: Path,
+    ironplcvm: Optional[Path],
+    profile: str,
+    timeout_s: float,
+    tmp_root: Path,
+    workers: int,
+    max_isolations: int,
+) -> List[Dict[str, Any]]:
+    """`L4_export_project` over every TwinCAT project tree (side-by-side with per-file)."""
+    by_id = {r["id"]: r for r in results}
+    groups = group_twincat_projects(entries, corpus_dir)
+    if not groups:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        return list(
+            ex.map(
+                lambda kv: evaluate_project(
+                    kv[0], kv[1], by_id, ironplcc, ironplcvm, profile, timeout_s, tmp_root, max_isolations
+                ),
+                groups.items(),
+            )
+        )
+
+
+def aggregate_projects(projects: List[Dict[str, Any]], results: List[Dict[str, Any]], wall_s: float) -> Dict[str, Any]:
+    """Report section for `L4_export_project`; the per-file funnel is never touched."""
+    by_id = {r["id"]: r for r in results}
+    project_stages: Counter[str] = Counter()
+    file_stages: Counter[str] = Counter()
+    first_codes: Counter[str] = Counter()
+    isolation_codes: Counter[str] = Counter()
+    vs_file: Counter[str] = Counter()
+    samples: Dict[str, Dict[str, Any]] = {}
+    isolated: List[Dict[str, Any]] = []
+    timeouts = 0
+    for p in projects:
+        project_stages[p["stage"]] += 1
+        timeouts += int(bool(p.get("timed_out")))
+        if p["status"] == "fail":
+            fc = p["first_code"] or "fail"
+            first_codes[fc] += 1
+            samples.setdefault(fc, {"project": p["project"], "blame": p.get("blame", {}), "detail": p.get("detail", "")})
+        for fid, f in sorted(p["file_records"].items()):
+            file_stages[f["stage"]] += 1
+            if f["role"] == "isolated_by_diagnostic":
+                isolation_codes[f.get("first_code") or "fail"] += 1
+                isolated.append({"project": p["project"], "id": fid, "first_code": f.get("first_code", ""), "export_line": f.get("export_line", 0)})
+            file_rank = STAGE_RANK.get(by_id.get(fid, {}).get("L4_export", {}).get("stage", ""), -1)
+            proj_rank = STAGE_RANK.get(f["stage"], -1)
+            vs_file["deeper" if proj_rank > file_rank else ("shallower" if proj_rank < file_rank else "same")] += 1
+    return {
+        "projects": len(projects),
+        "files": sum(p["files"] for p in projects),
+        "wall_time_s": round(wall_s, 2),
+        "timeouts": timeouts,
+        "project_stages": dict(sorted(project_stages.items())),
+        "file_stages": dict(sorted(file_stages.items())),
+        "file_vs_per_file_stage": dict(sorted(vs_file.items())),
+        "first_blocking_codes": first_codes.most_common(20),
+        "code_samples": samples,
+        "isolation_codes": isolation_codes.most_common(20),
+        "isolated_samples": isolated[:40],
+        "per_project": [
+            {k: p[k] for k in ("project", "files", "compiled_files", "isolated_files", "isolations", "stage", "first_code", "compile_ms")}
+            for p in projects
+        ],
+    }
 
 
 def probe_js_vm(cli: Path, tmp_root: Path) -> bool:
@@ -897,6 +1155,35 @@ def compare_matrix(old_path: Path, new_matrix: Dict[str, Any]) -> List[str]:
     return regressions
 
 
+def project_report_lines(proj: Optional[Dict[str, Any]]) -> List[str]:
+    """Markdown for `L4_export_project`, a separate table next to the per-file funnel."""
+    if not isinstance(proj, dict) or "projects" not in proj:
+        status = proj.get("status", "unavailable") if isinstance(proj, dict) else "unavailable"
+        return ["", f"## L4_export_project (TwinCAT project aggregation): `{status}`"]
+    lines = [
+        "",
+        "## L4_export_project — TwinCAT project aggregation (side-by-side, NOT merged into the per-file funnel)",
+        "",
+        f"- **Projects**: **{proj['projects']}** ({proj['files']} files), wall **{proj['wall_time_s']} s**, timeouts **{proj['timeouts']}**",
+        f"- **Per-file stage vs `L4_export` (file mode)**: {', '.join(f'`{k}={v}`' for k, v in proj['file_vs_per_file_stage'].items()) or '-'}",
+        "",
+        "| Stage | Projects | Files |",
+        "|---|---:|---:|",
+    ]
+    for st in sorted(set(proj["project_stages"]) | set(proj["file_stages"]), key=lambda k: STAGE_RANK.get(k, -1)):
+        lines.append(f"| `{st}` | {proj['project_stages'].get(st, 0)} | {proj['file_stages'].get(st, 0)} |")
+    if proj["first_blocking_codes"]:
+        lines.extend(["", "| Project First Code | Projects | Example project | Blamed file:line |", "|---|---:|---|---|"])
+        for code, cnt in proj["first_blocking_codes"][:15]:
+            smp = proj["code_samples"].get(code, {})
+            blame = smp.get("blame") or {}
+            where = f"`{blame.get('id', '')}`:{blame.get('export_line', '')}" if blame else "-"
+            lines.append(f"| `{code}` | {cnt} | `{smp.get('project', '')}` | {where} |")
+    if proj["isolation_codes"]:
+        lines.extend(["", "Isolated by blocking diagnostic: " + ", ".join(f"`{c}={n}`" for c, n in proj["isolation_codes"])])
+    return lines
+
+
 def write_markdown_reports(report: Dict[str, Any], out_dir: Path) -> None:
     m = report["meta"]
     s = report["summary"]
@@ -963,6 +1250,7 @@ def write_markdown_reports(report: Dict[str, Any], out_dir: Path) -> None:
             det = smp.get("detail", "").replace("|", "/").replace("\n", " ")[:130]
             q_lines.append(f"| `{code}` | {cnt} | `{smp.get('id', '')}` | {det} |")
 
+    q_lines.extend(project_report_lines(report.get("l4_export_project")))
     (out_dir / "quality-report.md").write_text("\n".join(q_lines) + "\n", encoding="utf-8")
 
     p_lines = [
@@ -1014,6 +1302,17 @@ def main() -> int:
         default="batch",
         help="L5 eval: one resident `eval --batch -` worker per thread (default) or one process per file",
     )
+    ap.add_argument(
+        "--no-l4-project",
+        action="store_true",
+        help="skip the side-by-side `L4_export_project` TwinCAT project aggregation",
+    )
+    ap.add_argument(
+        "--l4-project-max-isolations",
+        type=int,
+        default=8,
+        help="max files isolated (by blocking diagnostic) and recompiled per TwinCAT project",
+    )
     args = ap.parse_args()
 
     cli = args.cli.resolve()
@@ -1047,6 +1346,10 @@ def main() -> int:
         counter = [0]
         lock = threading.Lock()
         pool = ResidentEvalPool(cli) if js_vm and args.l5_eval_mode == "batch" else None
+        project_mode = ironplcc is not None and not args.no_l4_project
+        project_export_dir = tmp_root / "project-exports" if project_mode else None
+        if project_export_dir is not None:
+            project_export_dir.mkdir()
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
                 results = list(
@@ -1055,6 +1358,7 @@ def main() -> int:
                             e, cli, ironplcc, ironplcvm, args.ironplc_profile,
                             js_vm, args.timeout, tmp_root, counter, lock, len(entries),
                             pool.eval if pool else None,
+                            project_export_dir,
                         ),
                         entries,
                     )
@@ -1063,6 +1367,19 @@ def main() -> int:
             if pool:
                 pool.close()
         wall_s = time.perf_counter() - t_start
+
+        projects: List[Dict[str, Any]] = []
+        project_wall_s = 0.0
+        if project_mode and ironplcc is not None:
+            t_proj = time.perf_counter()
+            projects = run_project_phase(
+                results, entries, args.corpus_dir.resolve(), ironplcc, ironplcvm, args.ironplc_profile,
+                args.timeout, tmp_root, args.workers, max(0, args.l4_project_max_isolations),
+            )
+            project_wall_s = time.perf_counter() - t_proj
+            print(f"[stress] L4_export_project: {len(projects)} TwinCAT project(s) in {project_wall_s:.2f}s", flush=True)
+        for r in results:
+            r.pop(PROJECT_EXPORT_KEY, None)
 
     peak_rss_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     meta = {
@@ -1077,6 +1394,10 @@ def main() -> int:
         "l5_eval_mode": args.l5_eval_mode if js_vm else "unavailable",
     }
     report, matrix = aggregate(results, wall_s, peak_rss_kib, meta)
+    if project_mode:
+        report["l4_export_project"] = aggregate_projects(projects, results, project_wall_s)
+    else:
+        report["l4_export_project"] = {"status": "disabled" if ironplcc else "unavailable"}
     (args.out_dir / "stress-report.json").write_text(json.dumps(report, sort_keys=True, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     write_markdown_reports(report, args.out_dir)
     if args.save_matrix:
