@@ -2,7 +2,7 @@
 
 AI 驱动的无头 PLC 核心引擎（Rust，`AGPL-3.0-only`），面向 AI 提供 **JS/TS 编译/反编译 · 画图 / 看图 / 审图 / 格式转换 / 仿真桥接**。
 
-> **黄金手册（唯一架构准则）**：动代码前必须先读 [`docs/ARCHITECTURE_SPEC_V1.md`](docs/ARCHITECTURE_SPEC_V1.md)（v1.2，已冻结）与 [`docs/OBSERVABILITY_AND_CI_SPEC_V1.md`](docs/OBSERVABILITY_AND_CI_SPEC_V1.md)（日志/追踪回放/CI 安全落地规范 v1.0）。任何新增/修改不得违反其中的依赖矩阵、五条硬不变量、八条机械红线与可观测性/CI 同步铁律。
+> **黄金手册（唯一架构准则）**：动代码前必须先读 [`docs/ARCHITECTURE_SPEC_V1.md`](docs/ARCHITECTURE_SPEC_V1.md)（v1.2，已冻结）、[`docs/OBSERVABILITY_AND_CI_SPEC_V1.md`](docs/OBSERVABILITY_AND_CI_SPEC_V1.md)（日志/追踪回放/CI 安全落地规范 v1.0）与 [`docs/ASSURANCE_CHARTER_V1.md`](docs/ASSURANCE_CHARTER_V1.md)（外部纠偏裁判层宪章：黑盒差分 + 域合法蜕变 + 双角色隔离）。任何新增/修改不得违反其中的依赖矩阵、五条硬不变量、八条机械红线、功能准入四问与可观测性/CI 同步铁律。
 
 ## 架构铁律（与 `docs/ARCHITECTURE_SPEC_V1.md` 同步）
 
@@ -66,5 +66,6 @@ python3 -m unittest discover -s corpus/tests -v
 | 依赖矩阵 / 八条红线 G1–G8 | `scripts/ci/verify_architecture_gates.py` |
 | 错误码 / MCP 工具只增不减锁 | `scripts/ci/verify_stability_locks.py` |
 | 反膨胀 G9–G12（行数 / 重复 / 契约卡 / 内联测试） | `scripts/ci/verify_bloat_gates.py` |
+| 外部黑盒裁判（`plc-sim` vs `ironplcvm` + MR1–MR5） | `scripts/oracle/plc_assurance_oracle.py` |
 
 规则：动 `crates/**` 或新增 crate 的 PR 必须本地跑 `python3 scripts/ci/verify_bloat_gates.py --strict-ratchet` 并通过（`.github/workflows/gc-audit.yml` 会复核，含 jscpd / cargo-machete）。新生产文件 ≤ 1200 行、新内联 `#[cfg(test)]` ≤ 400 行；冻结大文件只减不增，缩了就同 PR 下调 `scripts/ci/bloat_baseline.json`，**严禁上调基线**，超限请拆文件 / 把测试挪到 `tests/` 或 `*_tests.rs`；新增 crate 同 PR 补契约卡。

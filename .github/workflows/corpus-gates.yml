@@ -21,10 +21,12 @@ on:
     branches: [main]
     paths:
       - "corpus/**"
+      - "scripts/oracle/**"
       - ".github/workflows/corpus-gates.yml"
   pull_request:
     paths:
       - "corpus/**"
+      - "scripts/oracle/**"
       - ".github/workflows/corpus-gates.yml"
 
 permissions:
@@ -232,12 +234,44 @@ jobs:
           print("baseline: no regression", rows)
           PY
 
+      - name: Run black-box assurance oracle (differential + metamorphic)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          python3 -m unittest discover -s scripts/oracle/tests -v
+          out="$RUNNER_TEMP/assurance-oracle-report.json"
+          # Uses the pinned ironplcc + ironplcvm installed above; never fakes PASS when absent.
+          python3 scripts/oracle/plc_assurance_oracle.py \
+            --cli target/release/maiyulao-plc \
+            --require-ironplc \
+            --out "$out"
+          rc=$?
+          if [ -f "$out" ]; then
+            python3 - "$out" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          s = r["charter_coverage"]["summary"]
+          print("\n### Assurance oracle (`docs/ASSURANCE_CHARTER_V1.md`)")
+          print(f"- ironplc_available: `{r['differential']['available']}`, vendor_ide_tested: `{r['vendor_ide_tested']}`")
+          print(f"- summary: pass={s['pass']}, fail={s['fail']}, unavailable={s['unavailable']}, total={s['total']}")
+          print("\n| suite | id | status | clause | detail |\n|---|---|---|---|---|")
+          for suite in ("metamorphic", "differential"):
+              for row in r[suite]["cases"]:
+                  detail = str(row.get("detail") or "").replace("|", "/").replace("\n", " ")[:180]
+                  print(f"| {suite} | `{row['id']}` | {row['status']} | {row['clause']} | {detail} |")
+          PY
+          fi
+          exit $rc
+
       - name: Upload gate report (baseline)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: corpus-gates-report
-          path: ${{ runner.temp }}/corpus-gates-report.json
+          path: |
+            ${{ runner.temp }}/corpus-gates-report.json
+            ${{ runner.temp }}/assurance-oracle-report.json
           if-no-files-found: warn
           retention-days: 30
 
