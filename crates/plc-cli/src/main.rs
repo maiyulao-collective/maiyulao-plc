@@ -9,6 +9,7 @@
 //! `0` ok, `1` gate / diff / assertion / IronPLC check failed, `2` arguments,
 //! parse, `LOSSY_REFUSED`, `BUDGET_EXCEEDED`, invalid scenario or unavailable tool.
 
+mod batch;
 mod engine;
 mod logging;
 mod mcp;
@@ -179,10 +180,19 @@ enum Commands {
     /// Run a JS/TS build script in the sandboxed VM (needs the `js-vm` feature; otherwise
     /// exits 2 with TOOL_UNAVAILABLE) and report the semantic fingerprint of every project it built.
     Eval {
-        script: PathBuf,
+        /// The script to run (omitted with `--batch`).
+        #[arg(required_unless_present = "batch", conflicts_with = "batch")]
+        script: Option<PathBuf>,
         /// The only directory `plc.open` / `p.save` may access (default: no file access).
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Resident batch mode: run every script path listed in LIST (one per line, `#`
+        /// comments skipped; `-` streams them from stdin) in this one process, each with a
+        /// fresh VM host, FuelBudget and trace, printing one flushed JSON line per script
+        /// (`seq`, `script`, `exit_code`, then `report` or `error_code` + `message`).
+        /// Exits 0 when every script succeeded, else 2.
+        #[arg(long, value_name = "LIST")]
+        batch: Option<PathBuf>,
     },
     /// Print the `plc` SDK TypeScript declarations (`plc_compiler.d.ts`).
     SdkDts,
@@ -556,7 +566,23 @@ fn run(cli: Cli, t: &mut RequestTrace) -> Result<RunOutcome> {
             print_json(&out)?;
             ok
         }
-        Commands::Eval { script, workspace } => {
+        Commands::Eval {
+            workspace,
+            batch: Some(list),
+            ..
+        } => {
+            let detail = json!({ "mode": "batch" });
+            let summary = t.stage_detail("eval", detail, &mut budget, |_| {
+                batch::run(&list, workspace.as_deref(), &cfg)
+            })?;
+            Ok((summary.exit_code(), None))
+        }
+        Commands::Eval {
+            script,
+            workspace,
+            batch: None,
+        } => {
+            let script = script.context("`eval` needs a SCRIPT (or --batch LIST)")?;
             let source = fs::read_to_string(&script)
                 .with_context(|| format!("failed to read script {}", script.display()))?;
             let report = t

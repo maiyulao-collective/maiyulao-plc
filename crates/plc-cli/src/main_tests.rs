@@ -453,6 +453,17 @@ fn cli_parses_m12b_vm_subcommands() {
         Commands::SdkHelp
     ));
     assert!(Cli::try_parse_from(["maiyulao-plc", "eval"]).is_err());
+    let cli = Cli::try_parse_from(["maiyulao-plc", "eval", "--batch", "-"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Commands::Eval {
+            script: None,
+            batch: Some(_),
+            ..
+        }
+    ));
+    // SCRIPT and --batch are mutually exclusive.
+    assert!(Cli::try_parse_from(["maiyulao-plc", "eval", "s.js", "--batch", "l"]).is_err());
 }
 
 #[test]
