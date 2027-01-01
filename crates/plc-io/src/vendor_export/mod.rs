@@ -1,8 +1,10 @@
-//! Vendor exporters for the `L0 ProjIR` (milestone M14a, `docs/ARCHITECTURE_SPEC_V1.md` §4.2):
-//! Siemens TIA Portal Openness **SimaticML** ([`export_simaticml`]) and Rockwell
-//! Studio 5000 **L5X** ([`export_l5x`]). TwinCAT export is out of scope here.
+//! Vendor exporters for the `L0 ProjIR` (milestones M14a / M14b,
+//! `docs/ARCHITECTURE_SPEC_V1.md` §4.2): Siemens TIA Portal Openness
+//! **SimaticML** ([`export_simaticml`]), Rockwell Studio 5000 **L5X**
+//! ([`export_l5x`]) and Beckhoff TwinCAT 3 **`TcPlcObject` XML**
+//! ([`export_twincat`]).
 //!
-//! Contract shared by both exporters:
+//! Contract shared by every exporter:
 //!
 //! * output is deterministic (no clock, no unordered maps; attributes of bagged
 //!   vendor nodes come from the `BTreeMap` of [`RawNode`]), so two exports of
@@ -20,8 +22,11 @@
 //!   back is `Dropped`. A project whose dialect is not the target vendor's
 //!   adds one `DIALECT_SEMANTICS_DIVERGENCE` entry per divergent dimension;
 //! * [`VendorExport::vendor_ide_tested`] is always `false`: the files are checked
-//!   against this crate's own importers only, never against TIA Portal or
-//!   Studio 5000.
+//!   against this crate's own importers only, never against TIA Portal,
+//!   Studio 5000 or TwinCAT XAE;
+//! * an exporter may attach a note to a POU it had to lower (LD rungs written as
+//!   ST, an FBD body left out, ...); the note is appended to that POU's
+//!   `CoercedWithWarning` reason, it never turns a difference into a match.
 //!
 //! Ledger unit (one item each): data type, global tag, POU, POU variable,
 //! bag slot (project / POU / tag), the scrubbing of characters XML 1.0 cannot
@@ -29,9 +34,11 @@
 
 mod l5x;
 mod simaticml;
+mod twincat;
 
 pub use l5x::export_l5x;
 pub use simaticml::export_simaticml;
+pub use twincat::export_twincat;
 
 use crate::load::{load_project_with_budget, LoadOpts, LoadSource};
 use crate::xml_out::XmlOut;
@@ -49,6 +56,8 @@ pub enum VendorFormat {
     SimaticMl,
     /// Rockwell Studio 5000 L5X XML.
     L5x,
+    /// Beckhoff TwinCAT 3 `TcPlcObject` XML (`.TcPOU` / `.TcGVL` / `.TcDUT`).
+    TwinCat,
 }
 
 impl VendorFormat {
@@ -57,6 +66,7 @@ impl VendorFormat {
         match self {
             Self::SimaticMl => DialectProfile::SiemensS7,
             Self::L5x => DialectProfile::RockwellLogix,
+            Self::TwinCat => DialectProfile::TwinCat3,
         }
     }
 
@@ -64,6 +74,7 @@ impl VendorFormat {
         match self {
             Self::SimaticMl => "simaticml",
             Self::L5x => "l5x",
+            Self::TwinCat => "twincat",
         }
     }
 
@@ -72,6 +83,7 @@ impl VendorFormat {
         match self {
             Self::SimaticMl => "export.xml",
             Self::L5x => "export.L5X",
+            Self::TwinCat => "export.TcPOU",
         }
     }
 }
@@ -85,7 +97,7 @@ pub struct VendorExport {
     /// Conserved three-bucket ledger of the export (see the module docs).
     pub ledger: LossyLedger,
     /// Always `false`: the document was only re-imported by `plc-io` itself and
-    /// has never been opened by TIA Portal / Studio 5000.
+    /// has never been opened by TIA Portal / Studio 5000 / TwinCAT XAE.
     pub vendor_ide_tested: bool,
 }
 
@@ -128,12 +140,14 @@ pub(crate) fn write_raw(
 /// Finish the document, re-import it and build the conserved ledger.
 ///
 /// `pou_names[i]` is the name POU `i` of `ir` gets on re-import (`None` when the
-/// exporter did not write it).
+/// exporter did not write it); `pou_notes[i]` (may be shorter) explains how the
+/// exporter had to lower POU `i`.
 pub(crate) fn finish(
     format: VendorFormat,
     ir: &ProjIR,
     out: XmlOut,
     pou_names: &[Option<String>],
+    pou_notes: &[Option<String>],
     budget: &mut FuelBudget,
 ) -> Result<VendorExport, PlcError> {
     let (xml, scrubbed) = out.finish().map_err(xml_err)?;
@@ -141,7 +155,11 @@ pub(crate) fn finish(
     let opts = LoadOpts {
         dialect: Some(format.native_dialect()),
         strict_lossy: false,
-        format: (format == VendorFormat::L5x).then_some(SourceFormat::L5x),
+        format: match format {
+            VendorFormat::SimaticMl => None,
+            VendorFormat::L5x => Some(SourceFormat::L5x),
+            VendorFormat::TwinCat => Some(SourceFormat::TwincatXml),
+        },
         fallback_name: Some(ir.name.clone()),
     };
     let source = LoadSource::named(xml.as_bytes(), format.file_name_hint());
@@ -156,7 +174,7 @@ pub(crate) fn finish(
         }
     })?;
     let mut ledger = Ledger::default();
-    ledger.compare(ir, &back, pou_names, budget)?;
+    ledger.compare(ir, &back, pou_names, pou_notes, budget)?;
     if scrubbed > 0 {
         ledger.coerced(
             budget,
@@ -303,6 +321,7 @@ impl Ledger {
         ir: &ProjIR,
         back: &ProjIR,
         pou_names: &[Option<String>],
+        pou_notes: &[Option<String>],
         budget: &mut FuelBudget,
     ) -> Result<(), PlcError> {
         for dt in &ir.data_types {
@@ -330,7 +349,14 @@ impl Ledger {
                     if expected != Some(pou.name.as_str()) {
                         diffs.insert(0, "name");
                     }
-                    self.outcome(budget, &path, &diffs)?;
+                    match pou_notes.get(i).and_then(Option::as_deref) {
+                        Some(note) if !diffs.is_empty() => self.coerced(
+                            budget,
+                            &path,
+                            format!("re-imported with different {}; {note}", diffs.join(", ")),
+                        )?,
+                        _ => self.outcome(budget, &path, &diffs)?,
+                    }
                 }
                 None => self.dropped(budget, &path, "POU")?,
             }

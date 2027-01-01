@@ -6,7 +6,8 @@
 //!   (ST / IL / LD element list / FBD / SFC, see the `plcopen_export` module)
 //! - Rockwell Studio 5000 L5X (`<RSLogix5000Content ...>`) — import via `l5x::rll`
 //! - IEC 61131-3 Structured Text (`.st`, `.iec`) — import via `iec61131`
-//! - Beckhoff TwinCAT XML (`.TcPOU`, `.TcGVL`, `.TcDUT`) — import via `roxmltree`
+//! - Beckhoff TwinCAT XML (`.TcPOU`, `.TcGVL`, `.TcDUT`) — import via `roxmltree`,
+//!   export via [`export_twincat`]
 //! - Siemens TIA Portal Openness SimaticML XML (`<Document>` with `SW.Blocks.*` /
 //!   `SW.Tags.*`) — basic import via the [`simaticml`] module
 //!
@@ -15,8 +16,9 @@
 //! connection graphs are reduced into series/parallel rung trees with a
 //! union-find over electrical nets.
 //!
-//! Vendor exporters (see the [`vendor_export`] module) write Siemens SimaticML
-//! and Rockwell L5X from the `L0 ProjIR` with a conserved three-bucket ledger;
+//! Vendor exporters (see the [`vendor_export`] module) write Siemens SimaticML,
+//! Rockwell L5X and Beckhoff TwinCAT 3 XML from the `L0 ProjIR` with a
+//! conserved three-bucket ledger;
 //! they are never claimed as validated by the vendor IDEs.
 //!
 //! Lossy mappings record explicit [`ConversionWarning`] entries instead of
@@ -48,7 +50,7 @@ pub use load::{
 };
 pub use plcopen_export::{export_plcopen_xml_with_warnings, TC6_NAMESPACE};
 pub use simaticml::import_simaticml_xml;
-pub use vendor_export::{export_l5x, export_simaticml, VendorExport, VendorFormat};
+pub use vendor_export::{export_l5x, export_simaticml, export_twincat, VendorExport, VendorFormat};
 
 use l5x::rll::{parse_rung, Operand, RungElement};
 use plc_ir::{
