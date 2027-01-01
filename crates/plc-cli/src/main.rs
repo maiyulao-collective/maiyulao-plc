@@ -10,17 +10,22 @@
 //! parse, `LOSSY_REFUSED`, `BUDGET_EXCEEDED`, invalid scenario or unavailable tool.
 
 mod engine;
+mod logging;
 mod mcp;
+mod replay;
+mod trace;
 mod vm;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use engine::{
-    apply_dt_ms, export_exit_code, export_st_report, load_project_view, parse_dialect, parse_dt_ms,
-    parse_naming_profile, render_to_dir, scenario_error, smt_report, smt_target_pou, summarize,
-    verify_exit_code, verify_report, Engine, LoadConfig,
+    apply_dt_ms, export_exit_code, export_st_report, load_project_view_traced, parse_dialect,
+    parse_dt_ms, parse_naming_profile, render_to_dir, scenario_error, smt_report, smt_target_pou,
+    summarize_traced, verify_exit_code, verify_report, Engine, LoadConfig,
 };
+use logging::{Format, Level, LogConfig};
 use plc_io::export_plcopen_xml;
+use plc_ir::PlcErrorCode;
 use plc_ir::{DialectProfile, FuelBudget, Severity};
 use plc_lint::{diff_projects, export_ld_smtlib_from_semir, lint_semir, NamingProfile};
 use plc_sim::{
@@ -28,9 +33,12 @@ use plc_sim::{
     Scenario, ScenarioReport,
 };
 use rmcp::ServiceExt;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
+use trace::RequestTrace;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,8 +49,24 @@ use std::process::ExitCode;
 struct Cli {
     #[command(flatten)]
     load: LoadArgs,
+    #[command(flatten)]
+    log: LogArgs,
     #[command(subcommand)]
     command: Commands,
+}
+
+/// Runtime logging options (logs only ever go to stderr / `--log-file`).
+#[derive(Debug, Clone, Default, Args)]
+struct LogArgs {
+    /// Minimum log level (default: `PLC_LOG`, else `RUST_LOG`, else warn).
+    #[arg(long, global = true, value_enum)]
+    log_level: Option<Level>,
+    /// stderr log format (default: json for `mcp` / non-TTY, pretty on a terminal).
+    #[arg(long, global = true, value_enum)]
+    log_format: Option<Format>,
+    /// Also append JSON log lines to this file (rotated at 64 MiB, 5 kept).
+    #[arg(long, global = true)]
+    log_file: Option<PathBuf>,
 }
 
 /// Load options accepted by every subcommand (and used as `mcp` server defaults).
@@ -166,6 +190,32 @@ enum Commands {
     SdkHelp,
     /// Run official rmcp stdio MCP server for AI agents (global flags become tool defaults).
     Mcp,
+    /// Print runtime diagnostics, or (with `--replay`) read-only replay a
+    /// `MAIYULAO_PLC_TRACE_JSONL` journal (exit 2 when it is damaged).
+    Doctor {
+        /// JSONL flight-recorder journal to replay (never modified).
+        #[arg(long)]
+        replay: Option<PathBuf>,
+        /// Only the request with this trace id.
+        #[arg(long, requires = "replay")]
+        trace_id: Option<String>,
+        /// Only requests with a `trace.node` of this POU (ASCII case-insensitive).
+        #[arg(long, requires = "replay")]
+        pou: Option<String>,
+        /// Only requests with a `trace.node` whose `node_id` or `tag` is exactly this.
+        #[arg(long, requires = "replay")]
+        node: Option<String>,
+        /// Skip this many selected events.
+        #[arg(long, default_value_t = 0, requires = "replay")]
+        offset: u64,
+        /// Events per page (1..=1000).
+        #[arg(long, default_value_t = replay::MAX_PAGE_EVENTS, requires = "replay",
+              value_parser = clap::value_parser!(u64).range(1..=1000))]
+        limit: u64,
+        /// Print JSON instead of a human summary.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -196,11 +246,39 @@ fn simulate_scenario(
     scenario: &Scenario,
     cfg: &LoadConfig,
     budget: &mut FuelBudget,
+    trace: &mut RequestTrace,
 ) -> Result<ScenarioReport> {
     let sem = engine
-        .semir(project_path, cfg, budget)
+        .semir_traced(project_path, cfg, budget, trace)
         .with_context(|| format!("failed to load {}", project_path.display()))?;
-    Ok(run_semir_scenario(&sem, scenario, budget).map_err(scenario_error)?)
+    let report = trace.stage("sim", budget, |b| {
+        run_semir_scenario(&sem, scenario, b).map_err(scenario_error)
+    })?;
+    trace_sim(trace, &report);
+    Ok(report)
+}
+
+/// `sim` lineage: every failed expectation is a `flagged` tag.
+pub(crate) fn trace_sim(trace: &mut RequestTrace, report: &ScenarioReport) {
+    trace.nodes_of("sim", &report.mismatches, "flagged");
+    trace.nodes_of("sim", &report.value_mismatches, "flagged");
+}
+
+/// Run the real local `ironplcc` check as an `ironplc` step.
+pub(crate) fn traced_ironplc(
+    trace: &mut RequestTrace,
+    budget: &FuelBudget,
+    source: &str,
+) -> plc_sim::IronPlcVerifyResult {
+    let (start, before) = (Instant::now(), (budget.remaining_steps, budget.max_bytes));
+    let verify = verify_st_with_ironplc(source);
+    let code = match verify.passed {
+        Some(true) => None,
+        Some(false) => Some(PlcErrorCode::VerifyFailed),
+        None => Some(PlcErrorCode::ToolUnavailable),
+    };
+    trace.record_step("ironplc", start, None, before, budget, code, Value::Null);
+    verify
 }
 
 /// Exit code for `sim-run`: 0 when every expectation held, 1 otherwise.
@@ -219,43 +297,113 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run().await {
-        Ok(code) => code,
+    let matches = Cli::command().get_matches();
+    let name = matches.subcommand_name().unwrap_or_default().to_string();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let mcp = matches!(cli.command, Commands::Mcp);
+    logging::init(&LogConfig::resolve(
+        cli.log.log_level,
+        cli.log.log_format,
+        cli.log.log_file.clone(),
+        mcp,
+    ));
+    trace::init_from_env();
+    if mcp {
+        return match serve_mcp(cli.load.config()).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                logging::error("mcp", &format!("error: {err:#}"), logging::fields([]));
+                ExitCode::from(2)
+            }
+        };
+    }
+    // Never append to the journal being replayed.
+    let canonical = |p: &Path| fs::canonicalize(p).ok();
+    let replaying_journal = match &cli.command {
+        Commands::Doctor {
+            replay: Some(path), ..
+        } => trace::journal_path().is_some_and(|j| canonical(j) == canonical(path)),
+        _ => false,
+    };
+    let mut trace = RequestTrace::begin_with(&name, "cli", None, !replaying_journal);
+    match run(cli, &mut trace) {
+        Ok((code, error)) => {
+            trace.end(code, error, None);
+            ExitCode::from(code)
+        }
         Err(err) => {
-            eprintln!("error: {err:#}");
+            let code = trace::TraceCode::trace_code(&err);
+            trace.end(2, code, Some(&format!("error: {err:#}")));
             ExitCode::from(2)
         }
     }
 }
 
-async fn run() -> Result<ExitCode> {
-    let cli = Cli::parse();
+async fn serve_mcp(cfg: LoadConfig) -> Result<()> {
+    let f = logging::fields([("trace_enabled", Value::Bool(trace::is_enabled()))]);
+    let msg = "stdio MCP server starting (stdout carries JSON-RPC only)";
+    logging::info("mcp", msg, f);
+    let server = mcp::PlcMcpServer::new(cfg);
+    let service = server
+        .serve(rmcp::transport::stdio())
+        .await
+        .context("failed to start rmcp stdio server")?;
+    service.waiting().await.context("MCP server task error")?;
+    Ok(())
+}
+
+/// `doctor` without `--replay`: honest local runtime diagnostics.
+fn doctor_report() -> Value {
+    let probe = probe_ironplc();
+    let trace_path_set = std::env::var_os(trace::ENV_TRACE_JSONL).is_some_and(|p| !p.is_empty());
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "js_vm_available": plc_vm::js_vm_available(),
+        "ironplcc_available": probe.compiler_path.is_some(),
+        "ironplcvm_available": probe.vm_path.is_some(),
+        "ironplc_detail": probe.detail,
+        "trace_enabled": trace::is_enabled(),
+        "trace_path_set": trace_path_set,
+        "trace_node_limit": trace::node_limit(),
+        "log_level": logging::level().as_str(),
+        "vendor_ide_tested": false,
+    })
+}
+
+/// Outcome of a subcommand: exit code and the canonical code of a non-zero exit.
+type RunOutcome = (u8, Option<PlcErrorCode>);
+
+fn run(cli: Cli, t: &mut RequestTrace) -> Result<RunOutcome> {
     let cfg = cli.load.config();
     let mut budget = cfg.budget();
     let mut engine = Engine::default();
+    let ok = Ok((0, None));
     match cli.command {
         Commands::Inspect { file } => {
             let sem = engine
-                .semir(&file, &cfg, &mut budget)
+                .semir_traced(&file, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", file.display()))?;
-            print_json(&summarize(&sem, &mut budget)?)?;
-            Ok(ExitCode::SUCCESS)
+            print_json(&summarize_traced(&sem, &mut budget, t)?)?;
+            ok
         }
         Commands::Convert { input, output, to } => {
-            let proj = load_project_view(&input, &cfg, &mut budget)
+            let proj = load_project_view_traced(&input, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", input.display()))?;
-            let out = match to {
-                ExportFormat::Json => proj.to_canonical_json()?,
-                ExportFormat::Plcopen => export_plcopen_xml(&proj)?,
-            };
+            let detail = json!({ "format": format!("{to:?}") });
+            let out = t.stage_detail("export", detail, &mut budget, |_| -> Result<String> {
+                Ok(match to {
+                    ExportFormat::Json => proj.to_canonical_json()?,
+                    ExportFormat::Plcopen => export_plcopen_xml(&proj)?,
+                })
+            })?;
             fs::write(&output, out)
                 .with_context(|| format!("failed to write {}", output.display()))?;
-            print_json(&serde_json::json!({
+            print_json(&json!({
                 "ok": true,
                 "output": output.display().to_string(),
                 "warnings": proj.warnings,
             }))?;
-            Ok(ExitCode::SUCCESS)
+            ok
         }
         Commands::Render {
             input,
@@ -264,14 +412,14 @@ async fn run() -> Result<ExitCode> {
             png,
         } => {
             let sem = engine
-                .semir(&input, &cfg, &mut budget)
+                .semir_traced(&input, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", input.display()))?;
-            let reports = render_to_dir(&sem, &out_dir, pou.as_deref(), png, &mut budget)?;
+            let reports = render_to_dir(&sem, &out_dir, pou.as_deref(), png, &mut budget, t)?;
             if reports.is_empty() {
                 bail!("no matching POU found to render");
             }
             print_json(&reports)?;
-            Ok(ExitCode::SUCCESS)
+            ok
         }
         Commands::Lint {
             input,
@@ -279,9 +427,10 @@ async fn run() -> Result<ExitCode> {
             naming_profile,
         } => {
             let sem = engine
-                .semir(&input, &cfg, &mut budget)
+                .semir_traced(&input, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", input.display()))?;
-            let report = lint_semir(&sem, naming_profile, &mut budget)?;
+            let report = t.stage("lint", &mut budget, |b| lint_semir(&sem, naming_profile, b))?;
+            t.nodes_of("lint", &report.findings, "flagged");
             let failed = match fail_on {
                 FailThreshold::Error => report.exceeds(Severity::Error),
                 FailThreshold::Warning => report.exceeds(Severity::Warning),
@@ -289,30 +438,36 @@ async fn run() -> Result<ExitCode> {
                 FailThreshold::Never => false,
             };
             print_json(&report)?;
-            Ok(ExitCode::from(u8::from(failed)))
+            Ok((u8::from(failed), None))
         }
         Commands::Diff { before, after } => {
-            let a = load_project_view(&before, &cfg, &mut budget)
+            let a = load_project_view_traced(&before, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", before.display()))?;
-            let b = load_project_view(&after, &cfg, &mut budget)
+            let b = load_project_view_traced(&after, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", after.display()))?;
-            let report = diff_projects(&a, &b);
+            let report = t.stage_ok("lint", json!({"op": "diff"}), &budget, || {
+                diff_projects(&a, &b)
+            });
             print_json(&report)?;
-            Ok(ExitCode::from(u8::from(report.changed)))
+            Ok((u8::from(report.changed), None))
         }
         Commands::SimProbe => {
-            print_json(&probe_ironplc())?;
-            Ok(ExitCode::SUCCESS)
+            let probe = t.stage_ok("ironplc", Value::Null, &budget, probe_ironplc);
+            print_json(&probe)?;
+            ok
         }
         Commands::ExportSt {
             input,
             output,
             verify_ironplc,
         } => {
-            let proj = load_project_view(&input, &cfg, &mut budget)
+            let proj = load_project_view_traced(&input, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", input.display()))?;
-            let export = export_project_st_with_warnings(&proj);
-            let verify = verify_ironplc.then(|| verify_st_with_ironplc(&export.source));
+            let export = t.stage_ok("export", Value::Null, &budget, || {
+                export_project_st_with_warnings(&proj)
+            });
+            t.nodes_of("export", &export.warnings, "dropped");
+            let verify = verify_ironplc.then(|| traced_ironplc(t, &budget, &export.source));
             match &output {
                 Some(path) => {
                     fs::write(path, &export.source)
@@ -325,18 +480,21 @@ async fn run() -> Result<ExitCode> {
                 }
                 None => {
                     print!("{}", export.source);
-                    let report = export_st_report(&export, None, verify.as_ref());
-                    eprintln!("{}", serde_json::to_string_pretty(&report)?);
+                    logging::stderr_report(&export_st_report(&export, None, verify.as_ref()));
                 }
             }
-            Ok(ExitCode::from(export_exit_code(verify.as_ref())))
+            let code = export_exit_code(verify.as_ref());
+            Ok((code, (code == 1).then_some(PlcErrorCode::VerifyFailed)))
         }
         Commands::ExportSmt { input, pou, output } => {
             let sem = engine
-                .semir(&input, &cfg, &mut budget)
+                .semir_traced(&input, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", input.display()))?;
             let target = smt_target_pou(&sem, pou.as_deref())?;
-            let smt = export_ld_smtlib_from_semir(&sem, &target, &mut budget)?;
+            let detail = json!({ "format": "smtlib2", "pou": target });
+            let smt = t.stage_detail("export", detail, &mut budget, |b| {
+                export_ld_smtlib_from_semir(&sem, &target, b)
+            })?;
             match &output {
                 Some(path) => {
                     fs::write(path, &smt)
@@ -345,19 +503,27 @@ async fn run() -> Result<ExitCode> {
                 }
                 None => {
                     print!("{smt}");
-                    let report = smt_report(&sem, &target, None, &smt);
-                    eprintln!("{}", serde_json::to_string_pretty(&report)?);
+                    logging::stderr_report(&smt_report(&sem, &target, None, &smt));
                 }
             }
-            Ok(ExitCode::SUCCESS)
+            ok
         }
         Commands::VerifyIronplc { input } => {
-            let proj = load_project_view(&input, &cfg, &mut budget)
+            let proj = load_project_view_traced(&input, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", input.display()))?;
-            let export = export_project_st_with_warnings(&proj);
-            let verify = verify_st_with_ironplc(&export.source);
+            let export = t.stage_ok("export", Value::Null, &budget, || {
+                export_project_st_with_warnings(&proj)
+            });
+            t.nodes_of("export", &export.warnings, "dropped");
+            let verify = traced_ironplc(t, &budget, &export.source);
             print_json(&verify_report(&export, &verify))?;
-            Ok(ExitCode::from(verify_exit_code(&verify)))
+            let code = verify_exit_code(&verify);
+            let error = match code {
+                1 => Some(PlcErrorCode::VerifyFailed),
+                2 => Some(PlcErrorCode::ToolUnavailable),
+                _ => None,
+            };
+            Ok((code, error))
         }
         Commands::SimRun {
             input,
@@ -366,9 +532,10 @@ async fn run() -> Result<ExitCode> {
         } => {
             let mut scenario = load_scenario_file(&scenario)?;
             apply_dt_ms(&mut scenario, dt_ms)?;
-            let report = simulate_scenario(&mut engine, &input, &scenario, &cfg, &mut budget)?;
+            let report = simulate_scenario(&mut engine, &input, &scenario, &cfg, &mut budget, t)?;
             print_json(&report)?;
-            Ok(ExitCode::from(scenario_exit_code(&report)))
+            let code = scenario_exit_code(&report);
+            Ok((code, (code == 1).then_some(PlcErrorCode::SimAssertFailed)))
         }
         Commands::Decompile {
             input,
@@ -380,40 +547,82 @@ async fn run() -> Result<ExitCode> {
                 emit_comments: !no_comments,
                 strict,
             };
-            let out = vm::decompile_file(&mut engine, &input, &cfg, &opts, &mut budget)
+            let out = vm::decompile_file(&mut engine, &input, &cfg, &opts, &mut budget, t)
                 .with_context(|| format!("failed to decompile {}", input.display()))?;
             if let Some(path) = &output {
                 fs::write(path, &out.code)
                     .with_context(|| format!("failed to write {}", path.display()))?;
             }
             print_json(&out)?;
-            Ok(ExitCode::SUCCESS)
+            ok
         }
         Commands::Eval { script, workspace } => {
             let source = fs::read_to_string(&script)
                 .with_context(|| format!("failed to read script {}", script.display()))?;
-            let report = vm::eval_source(&source, workspace, &mut budget)
+            let report = t
+                .stage("eval", &mut budget, |b| {
+                    vm::eval_source(&source, workspace, b)
+                })
                 .with_context(|| format!("failed to evaluate {}", script.display()))?;
+            vm::trace_eval(t, &report);
             print_json(&report)?;
-            Ok(ExitCode::SUCCESS)
+            ok
         }
         Commands::SdkDts => {
             print!("{}", plc_vm::DTS);
-            Ok(ExitCode::SUCCESS)
+            ok
         }
         Commands::SdkHelp => {
             print!("{}", plc_vm::HELP);
-            Ok(ExitCode::SUCCESS)
+            ok
         }
-        Commands::Mcp => {
-            let server = mcp::PlcMcpServer::new(cfg);
-            let service = server
-                .serve(rmcp::transport::stdio())
-                .await
-                .context("failed to start rmcp stdio server")?;
-            service.waiting().await.context("MCP server task error")?;
-            Ok(ExitCode::SUCCESS)
+        Commands::Doctor {
+            replay: None, json, ..
+        } => {
+            let report = doctor_report();
+            if json {
+                print_json(&report)?;
+            } else if let Some(map) = report.as_object() {
+                for (k, v) in map {
+                    println!("{k}: {v}");
+                }
+            }
+            ok
         }
+        Commands::Doctor {
+            replay: Some(path),
+            trace_id,
+            pou,
+            node,
+            offset,
+            limit,
+            json,
+        } => {
+            let q = replay::ReplayQuery {
+                trace_id,
+                pou,
+                node,
+                offset,
+                limit,
+            };
+            match replay::replay(&path, &q) {
+                Ok(report) if json => print_json(&report)?,
+                Ok(report) => print!("{}", replay::human_summary(&report)),
+                Err(e) => {
+                    if json {
+                        print_json(&json!({
+                            "schema_version": replay::REPLAY_SCHEMA_VERSION,
+                            "ok": false,
+                            "error_code": e.code,
+                            "message": e.message,
+                        }))?;
+                    }
+                    return Err(anyhow::Error::new(e).context("doctor --replay"));
+                }
+            }
+            ok
+        }
+        Commands::Mcp => bail!("`mcp` is served by main()"),
     }
 }
 
@@ -425,6 +634,7 @@ mod tests {
     use plc_ir::{CoilKind, ContactKind, LdNode, Pou, PouBody, PouKind, PouLanguage, Rung};
     use plc_ir::{PlcErrorCode, Project, SourceFormat};
     use rmcp::handler::server::wrapper::Parameters;
+    use rmcp::model::RequestMetaObject;
     use std::sync::Arc;
 
     fn seal_in_project() -> Project {
@@ -487,7 +697,14 @@ mod tests {
 
     fn simulate(project: &Path, sc: &Scenario) -> Result<ScenarioReport> {
         let cfg = LoadConfig::default();
-        simulate_scenario(&mut Engine::default(), project, sc, &cfg, &mut cfg.budget())
+        simulate_scenario(
+            &mut Engine::default(),
+            project,
+            sc,
+            &cfg,
+            &mut cfg.budget(),
+            &mut RequestTrace::disabled("test"),
+        )
     }
 
     #[test]
@@ -620,31 +837,40 @@ mod tests {
         let server = PlcMcpServer::new(LoadConfig::default());
 
         let summary = server
-            .plc_inspect(Parameters(PathParam {
-                path: path.clone(),
-                load: LoadParams::default(),
-            }))
+            .plc_inspect(
+                Parameters(PathParam {
+                    path: path.clone(),
+                    load: LoadParams::default(),
+                }),
+                RequestMetaObject::default(),
+            )
             .unwrap();
         assert_eq!(summary.0.dialect, "iec_strict");
         let lint = server
-            .plc_lint(Parameters(LintParam {
-                path: path.clone(),
-                naming_profile: Some("plcopen".into()),
-                load: LoadParams::default(),
-            }))
+            .plc_lint(
+                Parameters(LintParam {
+                    path: path.clone(),
+                    naming_profile: Some("plcopen".into()),
+                    load: LoadParams::default(),
+                }),
+                RequestMetaObject::default(),
+            )
             .unwrap();
         assert_eq!(lint.0["project"], "Motor");
         let sim = server
-            .plc_sim_run(Parameters(SimRunParam {
-                input: path.clone(),
-                scenario_path: None,
-                scenario: Some(serde_json::json!({
-                    "pou": "Main",
-                    "scans": [{"inputs": {"Start": true}, "expect": {"Motor": true}}]
-                })),
-                dt_ms: Some(50),
-                load: LoadParams::default(),
-            }))
+            .plc_sim_run(
+                Parameters(SimRunParam {
+                    input: path.clone(),
+                    scenario_path: None,
+                    scenario: Some(serde_json::json!({
+                        "pou": "Main",
+                        "scans": [{"inputs": {"Start": true}, "expect": {"Motor": true}}]
+                    })),
+                    dt_ms: Some(50),
+                    load: LoadParams::default(),
+                }),
+                RequestMetaObject::default(),
+            )
             .unwrap();
         assert_eq!(sim.0["passed"], true);
         assert_eq!(sim.0["traces"][0]["dt_ms"], 50);
@@ -656,31 +882,40 @@ mod tests {
 
         // Per-call options override the defaults and form their own snapshot.
         let s7 = server
-            .plc_inspect(Parameters(PathParam {
-                path: path.clone(),
-                load: LoadParams {
-                    dialect: Some("s7".into()),
-                    strict_lossy: None,
-                },
-            }))
+            .plc_inspect(
+                Parameters(PathParam {
+                    path: path.clone(),
+                    load: LoadParams {
+                        dialect: Some("s7".into()),
+                        strict_lossy: None,
+                    },
+                }),
+                RequestMetaObject::default(),
+            )
             .unwrap();
         assert_eq!(s7.0.dialect, "siemens_s7");
         assert_eq!(server.cache_stats().1, 2);
 
         // Bad option values are INVALID_ARGS, not silent defaults.
-        let bad = server.plc_lint(Parameters(LintParam {
-            path: path.clone(),
-            naming_profile: Some("hungarian".into()),
-            load: LoadParams::default(),
-        }));
+        let bad = server.plc_lint(
+            Parameters(LintParam {
+                path: path.clone(),
+                naming_profile: Some("hungarian".into()),
+                load: LoadParams::default(),
+            }),
+            RequestMetaObject::default(),
+        );
         assert!(matches!(bad, Err(e) if e.starts_with("INVALID_ARGS")));
-        let bad = server.plc_sim_run(Parameters(SimRunParam {
-            input: path,
-            scenario_path: None,
-            scenario: Some(serde_json::json!({"pou": "Main"})),
-            dt_ms: Some(0),
-            load: LoadParams::default(),
-        }));
+        let bad = server.plc_sim_run(
+            Parameters(SimRunParam {
+                input: path,
+                scenario_path: None,
+                scenario: Some(serde_json::json!({"pou": "Main"})),
+                dt_ms: Some(0),
+                load: LoadParams::default(),
+            }),
+            RequestMetaObject::default(),
+        );
         assert!(matches!(bad, Err(e) if e.starts_with("INVALID_ARGS")));
     }
 
@@ -864,6 +1099,7 @@ mod tests {
             &cfg,
             &plc_vm::DecompileOpts::default(),
             &mut budget,
+            &mut RequestTrace::disabled("test"),
         )
         .unwrap();
         assert!(out.loss_report.fingerprint_exact);
@@ -894,19 +1130,25 @@ mod tests {
         let path = write_project(dir.path());
         let server = PlcMcpServer::new(LoadConfig::default());
         let dec = server
-            .plc_decompile(Parameters(DecompileParam {
-                path: path.display().to_string(),
-                strict: Some(true),
-                emit_comments: None,
-                load: LoadParams::default(),
-            }))
+            .plc_decompile(
+                Parameters(DecompileParam {
+                    path: path.display().to_string(),
+                    strict: Some(true),
+                    emit_comments: None,
+                    load: LoadParams::default(),
+                }),
+                RequestMetaObject::default(),
+            )
             .unwrap()
             .0;
         assert_eq!(dec["loss_report"]["fingerprint_exact"], true);
-        let ev = server.plc_eval(Parameters(EvalParam {
-            source: dec["code"].as_str().unwrap().to_string(),
-            workspace_root: None,
-        }));
+        let ev = server.plc_eval(
+            Parameters(EvalParam {
+                source: dec["code"].as_str().unwrap().to_string(),
+                workspace_root: None,
+            }),
+            RequestMetaObject::default(),
+        );
         let js_vm = plc_vm::js_vm_available();
         match ev {
             Ok(v) => {
@@ -921,12 +1163,15 @@ mod tests {
                 assert!(e.starts_with("TOOL_UNAVAILABLE"), "{e}");
             }
         }
-        let missing = server.plc_decompile(Parameters(DecompileParam {
-            path: dir.path().join("nope.json").display().to_string(),
-            strict: None,
-            emit_comments: Some(false),
-            load: LoadParams::default(),
-        }));
+        let missing = server.plc_decompile(
+            Parameters(DecompileParam {
+                path: dir.path().join("nope.json").display().to_string(),
+                strict: None,
+                emit_comments: Some(false),
+                load: LoadParams::default(),
+            }),
+            RequestMetaObject::default(),
+        );
         assert!(missing.is_err());
     }
 

@@ -4,6 +4,7 @@
 //! `TOOL_UNAVAILABLE`).
 
 use crate::engine::{Engine, LoadConfig};
+use crate::trace::{NodeEvent, RequestTrace};
 use plc_ir::{freeze, DialectProfile, FreezeOpts, FuelBudget, PlcError};
 use plc_vm::{decompile, decompiler::hex, DecompileOpts, DecompileOutput, PlcVmHost, VmConfig};
 use serde::Serialize;
@@ -20,9 +21,47 @@ pub fn decompile_file(
     cfg: &LoadConfig,
     opts: &DecompileOpts,
     budget: &mut FuelBudget,
+    trace: &mut RequestTrace,
 ) -> Result<DecompileOutput, PlcError> {
-    let sem = engine.semir(path, cfg, budget)?;
-    decompile(&sem, opts, budget)
+    let sem = engine.semir_traced(path, cfg, budget, trace)?;
+    let out = trace.stage("decompile", budget, |b| decompile(&sem, opts, b))?;
+    trace_decompile(trace, &out);
+    Ok(out)
+}
+
+/// `decompile` lineage: unsupported constructs are `dropped`, properties the
+/// replay does not preserve are `flagged`; the replay fingerprint closes the request.
+pub fn trace_decompile(trace: &mut RequestTrace, out: &DecompileOutput) {
+    trace.fingerprint(&out.meta.semantic_fingerprint);
+    trace.nodes_of("decompile", &out.loss_report.unsupported, "dropped");
+    trace.nodes_of("decompile", &out.loss_report.not_preserved, "flagged");
+}
+
+/// `eval` lineage: one node per built project (`preserved` with its
+/// fingerprint as `after_hash`, or `flagged` when it could not be frozen).
+pub fn trace_eval(trace: &mut RequestTrace, report: &EvalReport) {
+    let last = report.projects.last();
+    if let Some(fp) = last.and_then(|p| p.semantic_fingerprint.as_deref()) {
+        trace.fingerprint(fp);
+    }
+    for p in &report.projects {
+        let ev = NodeEvent {
+            tag: Some(p.name.clone()),
+            node_id: Some(format!("project/{}", p.id)),
+            disposition: if p.freeze_error.is_some() {
+                "flagged"
+            } else {
+                "preserved"
+            },
+            after_hash: p
+                .semantic_fingerprint
+                .as_ref()
+                .map(|h| h.chars().take(16).collect()),
+            reason: p.freeze_error.clone(),
+            ..NodeEvent::default()
+        };
+        trace.node("eval", ev);
+    }
 }
 
 /// One project a script left in the VM host, frozen for comparison.
