@@ -31,6 +31,7 @@ import math
 import os
 import re
 import resource
+import select
 import shutil
 import signal
 import subprocess
@@ -40,7 +41,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 IRONPLC_CODE_RE = re.compile(r"error\[(P\d{4})\]")
@@ -104,17 +105,16 @@ def percentile(values: Sequence[float], pct: float) -> float:
     return round(ordered[f] + (ordered[c] - ordered[f]) * (k - f), 2)
 
 
-def run_cmd(
-    argv: Sequence[str],
-    timeout_s: float,
-    max_mem_mb: int = 2048,
-) -> Tuple[Optional[int], str, str, bool, float]:
+def _child_env() -> Dict[str, str]:
     env = dict(os.environ)
     env["RUST_BACKTRACE"] = "0"
     env["NO_COLOR"] = "1"
     env["CLICOLOR"] = "0"
     env.setdefault("LC_ALL", "C.UTF-8")
+    return env
 
+
+def _mem_limit(max_mem_mb: int) -> Callable[[], None]:
     def _preexec() -> None:
         if max_mem_mb > 0:
             lim = max_mem_mb * 1024 * 1024
@@ -123,6 +123,17 @@ def run_cmd(
             except (ValueError, OSError):
                 pass
 
+    return _preexec
+
+
+CmdResult = Tuple[Optional[int], str, str, bool, float]
+
+
+def run_cmd(
+    argv: Sequence[str],
+    timeout_s: float,
+    max_mem_mb: int = 2048,
+) -> CmdResult:
     t0 = time.perf_counter()
     try:
         proc = subprocess.Popen(
@@ -130,9 +141,9 @@ def run_cmd(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
-            env=env,
+            env=_child_env(),
             start_new_session=True,
-            preexec_fn=_preexec,
+            preexec_fn=_mem_limit(max_mem_mb),
         )
     except OSError as exc:
         return None, "", f"{type(exc).__name__}: {exc}", False, (time.perf_counter() - t0) * 1000.0
@@ -148,6 +159,168 @@ def run_cmd(
         timed_out = True
     ms = (time.perf_counter() - t0) * 1000.0
     return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), timed_out, ms
+
+
+class ResidentEval:
+    """One long-lived `maiyulao-plc eval --batch -` worker (issue #25).
+
+    Streams one script path per line and reads back exactly one JSON record per
+    script, so the L5 gate pays the process / JS-VM cold start once per worker
+    instead of once per file. The CLI gives every script a fresh VM host,
+    FuelBudget and trace. `eval()` returns the same `(rc, stdout, stderr,
+    timed_out, ms)` tuple as `run_cmd([cli, "eval", script])`, so L5
+    classification is unchanged. A timeout or crash kills the worker; the next
+    call starts a new one (the failing file is still classified).
+    """
+
+    def __init__(self, cli: Path, max_mem_mb: int = 2048) -> None:
+        self.cli = cli
+        self.max_mem_mb = max_mem_mb
+        self.proc: Optional[subprocess.Popen] = None
+        self.err_file: Any = None
+        self.buf = b""
+        self.spawned = 0
+
+    def _spawn(self) -> None:
+        self.err_file = tempfile.TemporaryFile()
+        self.buf = b""
+        self.proc = subprocess.Popen(
+            [str(self.cli), "eval", "--batch", "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self.err_file,
+            env=_child_env(),
+            start_new_session=True,
+            preexec_fn=_mem_limit(self.max_mem_mb),
+            bufsize=0,
+        )
+        self.spawned += 1
+
+    def _stderr_tail(self, limit: int = 4096) -> str:
+        if self.err_file is None:
+            return ""
+        try:
+            self.err_file.seek(0, os.SEEK_END)
+            size = self.err_file.tell()
+            self.err_file.seek(max(0, size - limit))
+            return self.err_file.read().decode("utf-8", "replace")
+        except (OSError, ValueError):
+            return ""
+
+    def _close_err(self) -> None:
+        err, self.err_file = self.err_file, None
+        if err is not None:
+            err.close()
+
+    def _kill(self) -> Optional[int]:
+        proc, self.proc = self.proc, None
+        self._close_err()
+        if proc is None:
+            return None
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        for pipe in (proc.stdin, proc.stdout):
+            try:
+                if pipe:
+                    pipe.close()
+            except OSError:
+                pass
+        return proc.wait()
+
+    def _read_line(self, deadline: float) -> Tuple[Optional[bytes], bool]:
+        assert self.proc is not None and self.proc.stdout is not None
+        fd = self.proc.stdout.fileno()
+        while b"\n" not in self.buf:
+            left = deadline - time.perf_counter()
+            if left <= 0:
+                return None, True
+            ready, _w, _x = select.select([fd], [], [], left)
+            if not ready:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return None, False
+            self.buf += chunk
+        line, _sep, self.buf = self.buf.partition(b"\n")
+        return line, False
+
+    def eval(self, script: Path, timeout_s: float) -> CmdResult:
+        t0 = time.perf_counter()
+        if self.proc is None or self.proc.poll() is not None:
+            self._kill()
+            try:
+                self._spawn()
+            except OSError as exc:
+                return None, "", f"{type(exc).__name__}: {exc}", False, (time.perf_counter() - t0) * 1000.0
+        assert self.proc is not None and self.proc.stdin is not None
+        try:
+            self.proc.stdin.write((str(script) + "\n").encode("utf-8"))
+            self.proc.stdin.flush()
+            line, timed_out = self._read_line(t0 + timeout_s)
+        except (BrokenPipeError, OSError):
+            line, timed_out = None, False
+        ms = (time.perf_counter() - t0) * 1000.0
+        if line is None:
+            tail = self._stderr_tail()
+            rc = self._kill()
+            return rc, "", tail, timed_out, ms
+        try:
+            rec = json.loads(line.decode("utf-8", "replace"))
+            if rec.get("script") != str(script):
+                raise ValueError("batch record for another script")
+        except (ValueError, AttributeError) as exc:
+            tail = self._stderr_tail()
+            self._kill()
+            return 2, "", f"invalid batch record ({exc}): {short_diag(line.decode('utf-8', 'replace'))} {tail}", False, ms
+        rc = int(rec.get("exit_code", 2))
+        if rc == 0:
+            return 0, json.dumps(rec.get("report")), "", False, ms
+        code = rec.get("error_code") or ""
+        return rc, "", f"{code}: {rec.get('message', '')}".strip(), False, ms
+
+    def close(self, timeout_s: float = 10.0) -> None:
+        proc = self.proc
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=timeout_s)
+            self.proc = None
+        except (subprocess.TimeoutExpired, OSError):
+            self._kill()
+        if proc.stdout:
+            proc.stdout.close()
+        self._close_err()
+
+
+class ResidentEvalPool:
+    """One `ResidentEval` per worker thread; `close()` reaps them all (so
+    `RUSAGE_CHILDREN` peak RSS includes the resident workers)."""
+
+    def __init__(self, cli: Path, max_mem_mb: int = 2048) -> None:
+        self.cli = cli
+        self.max_mem_mb = max_mem_mb
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._all: List[ResidentEval] = []
+
+    def eval(self, script: Path, timeout_s: float) -> CmdResult:
+        worker = getattr(self._local, "worker", None)
+        if worker is None:
+            worker = ResidentEval(self.cli, self.max_mem_mb)
+            self._local.worker = worker
+            with self._lock:
+                self._all.append(worker)
+        return worker.eval(script, timeout_s)
+
+    def close(self) -> None:
+        with self._lock:
+            workers, self._all = self._all, []
+        for w in workers:
+            w.close()
 
 
 def classify_crash(rc: Optional[int], err: str, timed_out: bool) -> Optional[str]:
@@ -362,6 +535,7 @@ def evaluate_one(
     counter: List[int],
     counter_lock: threading.Lock,
     total: int,
+    l5_eval: Optional[Callable[[Path, float], CmdResult]] = None,
 ) -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(dir=str(tmp_root)) as td:
         work = Path(td)
@@ -521,7 +695,10 @@ def evaluate_one(
                     if not js_vm:
                         res["L5"] = {"status": "decompiled_no_js_vm", "unsupported_count": unsupported_n}
                     else:
-                        rc5e, o5e, e5e, to5e, ms5e = run_cmd([str(cli), "eval", str(code_js)], timeout_s)
+                        if l5_eval is not None:
+                            rc5e, o5e, e5e, to5e, ms5e = l5_eval(code_js, timeout_s)
+                        else:
+                            rc5e, o5e, e5e, to5e, ms5e = run_cmd([str(cli), "eval", str(code_js)], timeout_s)
                         if to5e:
                             res["timeouts"] += 1
                         t_l5 += ms5e
@@ -831,6 +1008,12 @@ def main() -> int:
     ap.add_argument("--compare-matrix", type=Path, default=None)
     ap.add_argument("--fail-on-l1-crash", action="store_true")
     ap.add_argument("--max-rss-mb", type=float, default=256.0)
+    ap.add_argument(
+        "--l5-eval-mode",
+        choices=("batch", "process"),
+        default="batch",
+        help="L5 eval: one resident `eval --batch -` worker per thread (default) or one process per file",
+    )
     args = ap.parse_args()
 
     cli = args.cli.resolve()
@@ -859,20 +1042,26 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="plc-stress-") as td:
         tmp_root = Path(td)
         js_vm = probe_js_vm(cli, tmp_root)
-        print(f"[stress] starting v2: files={len(entries)}, workers={args.workers}, js_vm={js_vm}, ironplcc={ironplc_ver}", flush=True)
+        print(f"[stress] starting v2: files={len(entries)}, workers={args.workers}, js_vm={js_vm}, l5_eval_mode={args.l5_eval_mode}, ironplcc={ironplc_ver}", flush=True)
         t_start = time.perf_counter()
         counter = [0]
         lock = threading.Lock()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-            results = list(
-                ex.map(
-                    lambda e: evaluate_one(
-                        e, cli, ironplcc, ironplcvm, args.ironplc_profile,
-                        js_vm, args.timeout, tmp_root, counter, lock, len(entries),
-                    ),
-                    entries,
+        pool = ResidentEvalPool(cli) if js_vm and args.l5_eval_mode == "batch" else None
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+                results = list(
+                    ex.map(
+                        lambda e: evaluate_one(
+                            e, cli, ironplcc, ironplcvm, args.ironplc_profile,
+                            js_vm, args.timeout, tmp_root, counter, lock, len(entries),
+                            pool.eval if pool else None,
+                        ),
+                        entries,
+                    )
                 )
-            )
+        finally:
+            if pool:
+                pool.close()
         wall_s = time.perf_counter() - t_start
 
     peak_rss_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
@@ -885,6 +1074,7 @@ def main() -> int:
         "workers": max(1, args.workers),
         "timeout_s": args.timeout,
         "ironplc_profile": args.ironplc_profile,
+        "l5_eval_mode": args.l5_eval_mode if js_vm else "unavailable",
     }
     report, matrix = aggregate(results, wall_s, peak_rss_kib, meta)
     (args.out_dir / "stress-report.json").write_text(json.dumps(report, sort_keys=True, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -920,3 +1110,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

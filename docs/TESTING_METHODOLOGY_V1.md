@@ -57,6 +57,8 @@ python3 corpus/stress_benchmark.py \
   --fail-on-l1-crash
 ```
 
+> `L5` 的 `eval` 默认走常驻模式（`--l5-eval-mode batch`）：每个压测线程保持一个 `maiyulao-plc eval --batch -` 进程，逐行送脚本路径、逐行读 JSON 记录，省掉每文件一次的进程与 JS VM 冷启动；CLI 对每条脚本都新建 `PlcVmHost`、`FuelBudget` 与 trace，报告内容与单进程 `eval` 完全一致。需要对照旧口径时加 `--l5-eval-mode process`。性能对比仍按本节要求 3 次取中位数汇报 `L5 p50/p95`、总耗时与 `peak_child_rss_mb`。
+
 对应流水线：
 - 小样本硬门禁 + 外部裁判（含 `--features js-vm`）：`.github/workflows/corpus-gates.yml`
 - 全量 1,800 文件压测 + 双报告：`.github/workflows/corpus-stress.yml`
