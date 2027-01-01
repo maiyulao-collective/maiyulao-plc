@@ -2,7 +2,7 @@
 //! blocks, plant coupling and the IronPLC compile-and-run adapter.
 
 use super::*;
-use plc_ir::{PinBinding, PouLanguage, SourceFormat};
+use plc_ir::{PinBinding, Pou, PouKind, PouLanguage, SourceFormat};
 
 fn contact(id: &str, operand: &str, kind: ContactKind) -> LdNode {
     LdNode::Contact {

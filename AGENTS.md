@@ -2,7 +2,7 @@
 
 AI 驱动的无头 PLC 核心引擎（Rust，`AGPL-3.0-only`），面向 AI 提供 **JS/TS 编译/反编译 · 画图 / 看图 / 审图 / 格式转换 / 仿真桥接**。
 
-> **黄金手册（唯一架构准则）**：动代码前必须先读 [`docs/ARCHITECTURE_SPEC_V1.md`](docs/ARCHITECTURE_SPEC_V1.md)（v1.2，已冻结）、[`docs/OBSERVABILITY_AND_CI_SPEC_V1.md`](docs/OBSERVABILITY_AND_CI_SPEC_V1.md)（日志/追踪回放/CI 安全落地规范 v1.0）与 [`docs/ASSURANCE_CHARTER_V1.md`](docs/ASSURANCE_CHARTER_V1.md)（外部纠偏裁判层宪章：黑盒差分 + 域合法蜕变 + 双角色隔离）。任何新增/修改不得违反其中的依赖矩阵、五条硬不变量、八条机械红线、功能准入四问与可观测性/CI 同步铁律。
+> **黄金手册（唯一架构准则）**：动代码前必须先读 [`docs/ARCHITECTURE_SPEC_V1.md`](docs/ARCHITECTURE_SPEC_V1.md)（v1.2，已冻结）、[`docs/OBSERVABILITY_AND_CI_SPEC_V1.md`](docs/OBSERVABILITY_AND_CI_SPEC_V1.md)（日志/追踪回放/CI 安全落地规范 v1.0）、[`docs/ASSURANCE_CHARTER_V1.md`](docs/ASSURANCE_CHARTER_V1.md)（外部纠偏裁判层宪章：黑盒差分 + 域合法蜕变 + 双角色隔离）与 [`docs/TESTING_METHODOLOGY_V1.md`](docs/TESTING_METHODOLOGY_V1.md)（1,800+ 真文件五级压测与双报告方法论，含 `corpus/stress_benchmark.py` SOP）。任何新增/修改不得违反其中的依赖矩阵、五条硬不变量、八条机械红线、功能准入四问与可观测性/CI 同步铁律。
 
 ## 架构铁律（与 `docs/ARCHITECTURE_SPEC_V1.md` 同步）
 

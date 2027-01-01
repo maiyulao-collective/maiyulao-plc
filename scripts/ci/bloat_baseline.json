@@ -14,8 +14,7 @@
     "crates/plc-io/src/plcopen_graph.rs": 1381,
     "crates/plc-io/src/simaticml.rs": 1499,
     "crates/plc-lint/src/lib.rs": 1286,
-    "crates/plc-render/src/lib.rs": 2187,
-    "crates/plc-sim/src/lib.rs": 1782
+    "crates/plc-render/src/lib.rs": 2187
   },
   "g12_frozen_inline_test_lines": {
     "crates/plc-io/src/lib.rs": 624,

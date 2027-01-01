@@ -1,0 +1,135 @@
+# 大规模多格式 PLC 压测流水线（外部语料仓 maiyulao-plc-corpus，钉死 SHA）。
+#
+# 红线：外部语料只检出到 $RUNNER_TEMP（仓库工作区之外），绝不提交、绝不 include_bytes!。
+# 产出：L1-L5 全量质量报告 (quality-report.md)、耗时/吞吐/内存性能报告 (performance-report.md)
+# 以及完整聚合 JSON (stress-report.json)。L1 只要出现任意崩溃/panic/超时/OOM 立即失败。
+name: Corpus stress benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "可选限制文件数（0 = 全量 1800 个 PLC 文件）"
+        type: string
+        default: "0"
+  schedule:
+    - cron: "47 4 * * 1" # 每周一 04:47 UTC
+  push:
+    branches: [main]
+    paths:
+      - "corpus/stress_benchmark.py"
+      - ".github/workflows/corpus-stress.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: corpus-stress-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  IRONPLC_VERSION: "0.267.0"
+  IRONPLC_ASSET: ironplcc-x86_64-linux-musl.tar.gz
+  IRONPLC_SHA256: bea3c5e4675bfe2eb9ee13764dcdfc92711a674dfe231249504aad6076f5d48b
+  CORPUS_REPO: "maiyulao-collective/maiyulao-plc-corpus"
+  CORPUS_SHA: "d92436c27634ca236ed6b82dfdfc7d06949d1b3c"
+
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Rust toolchain (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -Vv
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build release CLI (with js-vm for L5 replay)
+        run: cargo build --release --features js-vm --bin maiyulao-plc
+
+      - name: Install IronPLC (pinned, sha256-verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="https://github.com/ironplc/ironplc/releases/download/v${IRONPLC_VERSION}"
+          dl="$RUNNER_TEMP/ironplc-dl"
+          dest="$RUNNER_TEMP/ironplc"
+          mkdir -p "$dl" "$dest"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$dl/$IRONPLC_ASSET" "$base/$IRONPLC_ASSET"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$dl/$IRONPLC_ASSET.sha256" "$base/$IRONPLC_ASSET.sha256"
+          published="$(awk '{print $1}' "$dl/$IRONPLC_ASSET.sha256")"
+          if [ "$published" != "$IRONPLC_SHA256" ]; then
+            echo "::error::release .sha256 ($published) != pinned IRONPLC_SHA256 ($IRONPLC_SHA256)"; exit 1
+          fi
+          echo "$IRONPLC_SHA256  $dl/$IRONPLC_ASSET" | sha256sum -c -
+          if tar tzf "$dl/$IRONPLC_ASSET" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+            echo "::error::unsafe member path in $IRONPLC_ASSET"; exit 1
+          fi
+          tar xzf "$dl/$IRONPLC_ASSET" -C "$dest" --no-same-owner
+          echo "IRONPLCC_BIN=$dest/ironplcc" >> "$GITHUB_ENV"
+          test -x "$dest/ironplcvm" && echo "IRONPLCVM_BIN=$dest/ironplcvm" >> "$GITHUB_ENV" || true
+
+      - name: Checkout pinned external corpus (outside work tree)
+        shell: bash
+        run: |
+          set -euo pipefail
+          corpus_dir="$RUNNER_TEMP/plc-corpus"
+          rm -rf "$corpus_dir"
+          mkdir -p "$corpus_dir"
+          git -C "$corpus_dir" init -q
+          git -C "$corpus_dir" remote add origin "https://github.com/${CORPUS_REPO}.git"
+          git -C "$corpus_dir" fetch --depth 1 -q origin "$CORPUS_SHA"
+          git -C "$corpus_dir" checkout --detach -q FETCH_HEAD
+          got="$(git -C "$corpus_dir" rev-parse HEAD)"
+          test "$got" = "$CORPUS_SHA" || { echo "::error::corpus SHA mismatch ($got != $CORPUS_SHA)"; exit 1; }
+          python3 "$corpus_dir/scripts/verify_catalog.py"
+          echo "STRESS_CORPUS_DIR=$corpus_dir" >> "$GITHUB_ENV"
+
+      - name: Run full L1-L5 stress benchmark
+        shell: bash
+        env:
+          LIMIT: ${{ inputs.limit || '0' }}
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/stress-out"
+          mkdir -p "$out"
+          python3 corpus/stress_benchmark.py \
+            --cli target/release/maiyulao-plc \
+            --corpus-dir "$STRESS_CORPUS_DIR" \
+            --corpus-label "$CORPUS_REPO" \
+            --corpus-ref "$CORPUS_SHA" \
+            --ironplc-profile codesys \
+            --timeout 30 \
+            --limit "$LIMIT" \
+            --out-dir "$out" \
+            --fail-on-l1-crash
+          rc=$?
+          if [ -f "$out/quality-report.md" ]; then
+            cat "$out/quality-report.md" >> "$GITHUB_STEP_SUMMARY"
+            printf "\n---\n\n" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f "$out/performance-report.md" ]; then
+            cat "$out/performance-report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $rc
+
+      - name: Upload quality & performance reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corpus-stress-reports
+          path: |
+            ${{ runner.temp }}/stress-out/stress-report.json
+            ${{ runner.temp }}/stress-out/quality-report.md
+            ${{ runner.temp }}/stress-out/performance-report.md
+          if-no-files-found: warn
+          retention-days: 30
