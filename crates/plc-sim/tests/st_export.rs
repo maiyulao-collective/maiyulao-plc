@@ -266,3 +266,123 @@ fn sanitizes_dotted_pou_names_and_quoted_siemens_operands() {
         export.warnings
     );
 }
+
+/// A whole-file `.st` import as `plc_io::import_structured_text` stores it:
+/// every POU carries the complete source text as its body.
+fn st_file_project(name: &str, pous: &[(&str, PouKind)], src: &str) -> Project {
+    Project {
+        schema_version: IR_SCHEMA_VERSION.into(),
+        name: name.into(),
+        source_format: SourceFormat::StructuredText,
+        data_types: Vec::new(),
+        global_tags: Vec::new(),
+        pous: pous
+            .iter()
+            .map(|(pou_name, kind)| Pou {
+                name: (*pou_name).into(),
+                kind: *kind,
+                language: PouLanguage::St,
+                return_type: None,
+                variables: Vec::new(),
+                body: PouBody::StructuredText(src.into()),
+                span: None,
+            })
+            .collect(),
+        warnings: Vec::new(),
+    }
+}
+
+#[test]
+fn emits_st_file_starting_with_type_verbatim_without_wrapper_pou() {
+    // Issue #20: the fallback POU is named after the file (even a keyword like
+    // `program`); wrapping the file in it nested TYPE inside PROGRAM (P0002).
+    let src = "(* header comment *)\n{attribute 'x'}\ntype Phase : (IDLE, RUNNING); END_TYPE\n\nPROGRAM Main\nVAR\n    s : Phase;\nEND_VAR\ns := RUNNING;\nEND_PROGRAM\n";
+    let project = st_file_project("program", &[("program", PouKind::Program)], src);
+    let export = export_project_st_with_warnings(&project);
+    assert!(
+        !export.source.contains("PROGRAM program"),
+        "{}",
+        export.source
+    );
+    assert!(export.source.ends_with(src), "{}", export.source);
+    assert_eq!(
+        export.source.matches("END_PROGRAM").count(),
+        1,
+        "{}",
+        export.source
+    );
+    assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+}
+
+#[test]
+fn emits_st_file_starting_with_var_global_or_configuration_verbatim() {
+    for src in [
+        "VAR_GLOBAL\n    g : INT;\nEND_VAR\n\nPROGRAM gpio\ng := g + 1;\nEND_PROGRAM\n",
+        "CONFIGURATION Cfg\n    RESOURCE R ON PLC\n        PROGRAM Inst : Main;\n    END_RESOURCE\nEND_CONFIGURATION\n",
+    ] {
+        let project = st_file_project("gpio", &[("gpio", PouKind::Program)], src);
+        let export = export_project_st_with_warnings(&project);
+        assert!(!export.source.contains("PROGRAM gpio\nVAR_GLOBAL"), "{}", export.source);
+        assert!(!export.source.contains("PROGRAM gpio\nCONFIGURATION"), "{}", export.source);
+        assert!(export.source.ends_with(src), "{}", export.source);
+        assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+    }
+}
+
+#[test]
+fn emits_st_source_unit_shared_by_several_pous_once() {
+    // Issue #20 (FB_Base.st): two FBs parsed from one file share the whole-file body.
+    let src = "(* bases *)\nFUNCTION_BLOCK FB_Base\nVAR\n    a : BOOL;\nEND_VAR\na := TRUE;\nEND_FUNCTION_BLOCK\n\nFUNCTION_BLOCK FB_BaseV2\nVAR\n    b : INT;\nEND_VAR\nb := 2;\nEND_FUNCTION_BLOCK\n";
+    let project = st_file_project(
+        "FB_Base",
+        &[
+            ("FB_Base", PouKind::FunctionBlock),
+            ("FB_BaseV2", PouKind::FunctionBlock),
+        ],
+        src,
+    );
+    let export = export_project_st_with_warnings(&project);
+    assert_eq!(
+        export.source.matches("FUNCTION_BLOCK FB_Base\n").count(),
+        1,
+        "{}",
+        export.source
+    );
+    assert_eq!(
+        export.source.matches("FUNCTION_BLOCK FB_BaseV2\n").count(),
+        1,
+        "{}",
+        export.source
+    );
+    assert_eq!(export.warnings.len(), 1, "{:?}", export.warnings);
+    assert_eq!(export.warnings[0].code, "ST_EXPORT_SHARED_SOURCE_UNIT");
+    assert_eq!(export.warnings[0].path, "pous/FB_BaseV2");
+}
+
+#[test]
+fn keeps_distinct_generated_pous_with_identical_bodies_and_wraps_statement_bodies() {
+    // Negative cases: only self-contained source units are deduplicated or emitted
+    // verbatim; ordinary statement bodies (even ones starting with a `Type…`
+    // identifier) still get their generated POU header.
+    let project = st_file_project(
+        "two",
+        &[("A", PouKind::Program), ("B", PouKind::Program)],
+        "TypeCode := TypeCode + 1;\n",
+    );
+    let export = export_project_st_with_warnings(&project);
+    assert!(export.source.contains("PROGRAM A\n"), "{}", export.source);
+    assert!(export.source.contains("PROGRAM B\n"), "{}", export.source);
+    assert_eq!(
+        export.source.matches("TypeCode := TypeCode + 1;").count(),
+        2,
+        "{}",
+        export.source
+    );
+    assert_eq!(
+        export.source.matches("END_PROGRAM").count(),
+        2,
+        "{}",
+        export.source
+    );
+    assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+}
