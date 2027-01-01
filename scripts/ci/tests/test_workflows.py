@@ -85,6 +85,35 @@ class YamlSyntaxTests(unittest.TestCase):
             json.dumps(data, default=str)
 
 
+class ReleaseSizeCapTests(unittest.TestCase):
+    """体积阈值必须基于实测值并留足余量：既不能必红，也不能松到形同虚设。"""
+
+    # 实测字节数（run 53093273022 @ d97c260，x86_64-unknown-linux-gnu release）。
+    MEASURED_BYTES = {
+        "SIZE_CAP_DEFAULT_MIB": 19_300_136,
+        "SIZE_CAP_JS_VM_MIB": 32_842_720,
+    }
+
+    def _cap_mib(self, ci: str, name: str) -> int:
+        m = re.search(rf'(?m)^\s+{name}:\s*"(\d+)"\s*$', ci)
+        self.assertIsNotNone(m, f"{name} missing or not a quoted integer")
+        return int(m.group(1))
+
+    def test_caps_have_headroom_but_still_bite(self) -> None:
+        ci = text("ci.yml")
+        for name, measured in self.MEASURED_BYTES.items():
+            cap = self._cap_mib(ci, name) * 1024 * 1024
+            with self.subTest(cap=name):
+                self.assertGreaterEqual(cap, int(measured * 1.2), "cap too tight: <20% headroom")
+                self.assertLessEqual(cap, measured * 2, "cap too loose: >2x measured size")
+
+    def test_headroom_rule_rejects_bad_caps(self) -> None:
+        measured = self.MEASURED_BYTES["SIZE_CAP_JS_VM_MIB"]
+        for mib, ok in ((32, False), (40, True), (160, False)):
+            cap = mib * 1024 * 1024
+            self.assertEqual(int(measured * 1.2) <= cap <= measured * 2, ok, mib)
+
+
 class SpecShapeTests(unittest.TestCase):
     def test_ci_jobs_and_concurrency(self) -> None:
         ci = text("ci.yml")

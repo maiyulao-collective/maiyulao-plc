@@ -163,8 +163,11 @@ jobs:
     env:
       # 发布包体积门禁（§3.2-5）：阈值 = 实测体积 + 充足余量，Job Summary 每次打印实测值与余量。
       # 调阈值前先看最近一次 summary 的实测字节数，严禁拍脑袋收紧到必红。
-      SIZE_CAP_DEFAULT_MIB: "64"
-      SIZE_CAP_JS_VM_MIB: "160"
+      # 实测（run 53093273022 @ d97c260，x86_64-unknown-linux-gnu）：
+      #   default = 19,300,136 B (18.41 MiB) -> 上限 32 MiB（spec 默认值，余量 ~42%）
+      #   js-vm   = 32,842,720 B (31.32 MiB) -> 上限 40 MiB（取整 32 MiB + 25%，余量 ~22%）
+      SIZE_CAP_DEFAULT_MIB: "32"
+      SIZE_CAP_JS_VM_MIB: "40"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
