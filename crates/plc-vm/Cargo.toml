@@ -1,0 +1,30 @@
+[package]
+name = "plc-vm"
+description = "Sandboxed JS/TS build VM for maiyulao-plc (PlcVmHost bridge over pinned qa-agent-vm)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Pulls in the pinned `qa-agent-vm` engine (swc based). Without it `eval()`
+# honestly reports `TOOL_UNAVAILABLE` and no heavy dependency is compiled.
+js-vm = ["dep:qa-agent-vm"]
+
+[dependencies]
+plc-ir.workspace = true
+plc-io.workspace = true
+plc-render.workspace = true
+plc-lint.workspace = true
+plc-sim.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+qa-agent-vm = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

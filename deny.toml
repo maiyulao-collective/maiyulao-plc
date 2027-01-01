@@ -32,12 +32,16 @@ exceptions = [
     { allow = ["AGPL-3.0-only"], crate = "plc-render" },
     { allow = ["AGPL-3.0-only"], crate = "plc-lint" },
     { allow = ["AGPL-3.0-only"], crate = "plc-sim" },
+    { allow = ["AGPL-3.0-only"], crate = "plc-vm" },
     { allow = ["AGPL-3.0-only"], crate = "plc-cli" },
     # Zlib-only (permissive, OSI-approved, no copyleft). Pulled in transitively:
     # foldhash via hashbrown (petgraph) and read-fonts (usvg), slotmap via fontdb
     # (usvg -> resvg).
     { allow = ["Zlib"], crate = "foldhash" },
     { allow = ["Zlib"], crate = "slotmap" },
+    # Apache-2.0 plus the permissive LLVM linking exception (no copyleft).
+    # Build-only: psm -> stacker -> swc_ecma_parser -> qa-agent-vm (plc-vm `js-vm`).
+    { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "ar_archive_writer" },
 ]
 
 [bans]
@@ -51,6 +55,9 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# M11 (§5.1 / D2): the Apache-2.0 JS VM `qa-agent-vm`, pinned by exact `rev` in
+# the root Cargo.toml; no other git source is allowed.
+allow-git = ["https://github.com/quickagent-lab/quickagent"]
 
 [advisories]
 version = 2
