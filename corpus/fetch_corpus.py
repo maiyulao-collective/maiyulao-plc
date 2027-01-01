@@ -55,6 +55,7 @@ REQUIRED_SOURCE_IDS = (
 # 清单里允许出现的许可标识：SPDX 标准 ID、LicenseRef-* 自定义引用或 NOASSERTION。
 KNOWN_SPDX = frozenset(
     {
+        "0BSD",
         "Apache-2.0",
         "BSD-2-Clause",
         "BSD-3-Clause",

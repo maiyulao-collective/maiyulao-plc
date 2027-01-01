@@ -376,6 +376,258 @@
           "extract": null
         }
       ]
+    },
+    {
+      "id": "rockwell-l5x-sample",
+      "name": "Studio 5000 MCP real L5X sample",
+      "repo_or_url": "https://github.com/Nodeblue-AI/studio5000-mcp-server",
+      "homepage": "https://github.com/Nodeblue-AI/studio5000-mcp-server",
+      "license": "MIT",
+      "license_status": "verified",
+      "license_evidence_url": "https://raw.githubusercontent.com/Nodeblue-AI/studio5000-mcp-server/6462487bd1fa7e7a34ae355a6652d0e34d6cc70f/LICENSE",
+      "license_note": "MIT license verified at pinned commit; disk_only_test_no_embed policy applies.",
+      "formats": [
+        "rockwell-l5x"
+      ],
+      "license_policy": "disk_only_test_no_embed",
+      "verified_url": "https://github.com/Nodeblue-AI/studio5000-mcp-server/tree/6462487bd1fa7e7a34ae355a6652d0e34d6cc70f/tests/fixtures",
+      "pin": {
+        "kind": "git_commit",
+        "ref": "6462487bd1fa7e7a34ae355a6652d0e34d6cc70f"
+      },
+      "gates": [
+        "L1",
+        "L2",
+        "L4"
+      ],
+      "artifacts": [
+        {
+          "name": "sample.L5X",
+          "url": "https://raw.githubusercontent.com/Nodeblue-AI/studio5000-mcp-server/6462487bd1fa7e7a34ae355a6652d0e34d6cc70f/tests/fixtures/sample.l5x",
+          "dest": "rockwell-l5x-sample/sample.L5X",
+          "formats": [
+            "rockwell-l5x"
+          ],
+          "size_bytes": 15323,
+          "max_bytes": 262144,
+          "sha256": "4318cf365f920fd3ee346c3ecdb4c1dd1e4c20c8073e594f12bc3fe4326f2de7",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "LICENSE",
+          "url": "https://raw.githubusercontent.com/Nodeblue-AI/studio5000-mcp-server/6462487bd1fa7e7a34ae355a6652d0e34d6cc70f/LICENSE",
+          "dest": "rockwell-l5x-sample/LICENSE",
+          "formats": [
+            "license-text"
+          ],
+          "size_bytes": 1065,
+          "max_bytes": 262144,
+          "sha256": "85307951c5ad15de53f1195061adbb596aec06ab8b0d23d6cbfc0bedce792184",
+          "pin_status": "pinned",
+          "extract": null
+        }
+      ]
+    },
+    {
+      "id": "beckhoff-tf5310-twincat",
+      "name": "Beckhoff official TF5310 TwinCAT 3 CNC PLC samples (.TcPOU/.TcGVL/.TcDUT)",
+      "repo_or_url": "https://github.com/Beckhoff/TF5310_Sample",
+      "homepage": "https://github.com/Beckhoff/TF5310_Sample",
+      "license": "0BSD",
+      "license_status": "verified",
+      "license_evidence_url": "https://raw.githubusercontent.com/Beckhoff/TF5310_Sample/ef27d09deff41fa3b7284628bbc84058b0f09081/LICENSE",
+      "license_note": "Official Beckhoff GmbH 0BSD sample repository; disk_only_test_no_embed policy applies.",
+      "formats": [
+        "twincat-tcpou",
+        "twincat-tcgvl",
+        "twincat-tcdut"
+      ],
+      "license_policy": "disk_only_test_no_embed",
+      "verified_url": "https://github.com/Beckhoff/TF5310_Sample/tree/ef27d09deff41fa3b7284628bbc84058b0f09081",
+      "pin": {
+        "kind": "git_commit",
+        "ref": "ef27d09deff41fa3b7284628bbc84058b0f09081"
+      },
+      "gates": [
+        "L1",
+        "L2",
+        "L4"
+      ],
+      "artifacts": [
+        {
+          "name": "MAIN.TcPOU",
+          "url": "https://raw.githubusercontent.com/Beckhoff/TF5310_Sample/ef27d09deff41fa3b7284628bbc84058b0f09081/CNC%20Project%204%20Axis%20and%20Spindle/TC3_CNCPLCBase/MAIN.TcPOU",
+          "dest": "beckhoff-tf5310-twincat/MAIN.TcPOU",
+          "formats": [
+            "twincat-tcpou"
+          ],
+          "size_bytes": 1086,
+          "max_bytes": 262144,
+          "sha256": "ac2e52a623b3b40f228ea143554e0874b58356e2ca5d85dbe6f8a5c88526f526",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "FB_Alarm.TcPOU",
+          "url": "https://raw.githubusercontent.com/Beckhoff/TF5310_Sample/ef27d09deff41fa3b7284628bbc84058b0f09081/CNC%20Project%204%20Axis%20and%20Spindle/TC3_CNCPLCBase/Messages/FB_Alarm.TcPOU",
+          "dest": "beckhoff-tf5310-twincat/FB_Alarm.TcPOU",
+          "formats": [
+            "twincat-tcpou"
+          ],
+          "size_bytes": 2133,
+          "max_bytes": 262144,
+          "sha256": "5839d753e0e78ae0ceb59b2584fa50008d95ba2641189fa3a854f39584cdaba1",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "Global_HMI.TcGVL",
+          "url": "https://raw.githubusercontent.com/Beckhoff/TF5310_Sample/ef27d09deff41fa3b7284628bbc84058b0f09081/CNC%20Project%204%20Axis%20and%20Spindle/TC3_CNCPLCBase/HMI/Global_HMI.TcGVL",
+          "dest": "beckhoff-tf5310-twincat/Global_HMI.TcGVL",
+          "formats": [
+            "twincat-tcgvl"
+          ],
+          "size_bytes": 1123,
+          "max_bytes": 262144,
+          "sha256": "2e330fa43d0daf1cb3c5f7ec28f4a3ac6b0a78fb0fcd5929b83c216906d7c25d",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "ST_MachineData.TcDUT",
+          "url": "https://raw.githubusercontent.com/Beckhoff/TF5310_Sample/ef27d09deff41fa3b7284628bbc84058b0f09081/CNC%20Project%204%20Axis%20and%20Spindle/TC3_CNCPLCBase/HMI/ST_MachineData.TcDUT",
+          "dest": "beckhoff-tf5310-twincat/ST_MachineData.TcDUT",
+          "formats": [
+            "twincat-tcdut"
+          ],
+          "size_bytes": 441,
+          "max_bytes": 262144,
+          "sha256": "cfe89eed18e1b7049aab31de9dbbf4cbc365b78a62547f001f2dd0e1bdb86da1",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "LICENSE",
+          "url": "https://raw.githubusercontent.com/Beckhoff/TF5310_Sample/ef27d09deff41fa3b7284628bbc84058b0f09081/LICENSE",
+          "dest": "beckhoff-tf5310-twincat/LICENSE",
+          "formats": [
+            "license-text"
+          ],
+          "size_bytes": 686,
+          "max_bytes": 262144,
+          "sha256": "28e129cc45d67a281171057e50c6ab0dd125c569e72c586c04988a1b82cafbd6",
+          "pin_status": "pinned",
+          "extract": null
+        }
+      ]
+    },
+    {
+      "id": "ironplc-conformance",
+      "name": "IronPLC official ST & TwinCAT conformance fixtures",
+      "repo_or_url": "https://github.com/ironplc/ironplc",
+      "homepage": "https://github.com/ironplc/ironplc",
+      "license": "MIT",
+      "license_status": "verified",
+      "license_evidence_url": "https://raw.githubusercontent.com/ironplc/ironplc/cf4fdc4148267bec2aada732cc8adc9186fe8f28/LICENSE",
+      "license_note": "MIT license verified at pinned commit; disk_only_test_no_embed policy applies.",
+      "formats": [
+        "st",
+        "twincat-tcpou",
+        "twincat-tcgvl",
+        "twincat-tcdut"
+      ],
+      "license_policy": "disk_only_test_no_embed",
+      "verified_url": "https://github.com/ironplc/ironplc/tree/cf4fdc4148267bec2aada732cc8adc9186fe8f28",
+      "pin": {
+        "kind": "git_commit",
+        "ref": "cf4fdc4148267bec2aada732cc8adc9186fe8f28"
+      },
+      "gates": [
+        "L1",
+        "L2",
+        "L4"
+      ],
+      "artifacts": [
+        {
+          "name": "motor.st",
+          "url": "https://raw.githubusercontent.com/ironplc/ironplc/cf4fdc4148267bec2aada732cc8adc9186fe8f28/integrations/vscode/src/screenshots/fixtures/mcp-workspace/motor.st",
+          "dest": "ironplc-conformance/motor.st",
+          "formats": [
+            "st"
+          ],
+          "size_bytes": 395,
+          "max_bytes": 262144,
+          "sha256": "c2483961c57435dfd0b62b3961be4efad3b54ef2e65989fee074207306c7c0e7",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "first_steps_configuration.st",
+          "url": "https://raw.githubusercontent.com/ironplc/ironplc/cf4fdc4148267bec2aada732cc8adc9186fe8f28/compiler/ironplc-cli/resources/test/set/first_steps_configuration.st",
+          "dest": "ironplc-conformance/first_steps_configuration.st",
+          "formats": [
+            "st"
+          ],
+          "size_bytes": 259,
+          "max_bytes": 262144,
+          "sha256": "57a377edf9a08cd00aa9296fd7aa16c651948a8b05f54c7516b3eddc336ba557",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "valid.TcPOU",
+          "url": "https://raw.githubusercontent.com/ironplc/ironplc/cf4fdc4148267bec2aada732cc8adc9186fe8f28/integrations/vscode/src/test/functional/resources/valid.TcPOU",
+          "dest": "ironplc-conformance/valid.TcPOU",
+          "formats": [
+            "twincat-tcpou"
+          ],
+          "size_bytes": 295,
+          "max_bytes": 262144,
+          "sha256": "f392f4e445aef0531406529519c901ddeb2921b321b8288eaea6a9993a9998e2",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "valid.TcGVL",
+          "url": "https://raw.githubusercontent.com/ironplc/ironplc/cf4fdc4148267bec2aada732cc8adc9186fe8f28/integrations/vscode/src/test/functional/resources/valid.TcGVL",
+          "dest": "ironplc-conformance/valid.TcGVL",
+          "formats": [
+            "twincat-tcgvl"
+          ],
+          "size_bytes": 221,
+          "max_bytes": 262144,
+          "sha256": "9131caecfa709577f8c7d9f0a77159ea13b1d81ba2f36b5cc8f8e07450d13164",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "valid.TcDUT",
+          "url": "https://raw.githubusercontent.com/ironplc/ironplc/cf4fdc4148267bec2aada732cc8adc9186fe8f28/integrations/vscode/src/test/functional/resources/valid.TcDUT",
+          "dest": "ironplc-conformance/valid.TcDUT",
+          "formats": [
+            "twincat-tcdut"
+          ],
+          "size_bytes": 245,
+          "max_bytes": 262144,
+          "sha256": "c50649a6b07115681c53adffef8f5f9e9b64d63f1595d2d5806f022c6de18f02",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "LICENSE",
+          "url": "https://raw.githubusercontent.com/ironplc/ironplc/cf4fdc4148267bec2aada732cc8adc9186fe8f28/LICENSE",
+          "dest": "ironplc-conformance/LICENSE",
+          "formats": [
+            "license-text"
+          ],
+          "size_bytes": 1067,
+          "max_bytes": 262144,
+          "sha256": "9fd415a987ae56e10ace889d7acc5eb8d70cf99427ce9640d5ea98c2344acdbd",
+          "pin_status": "pinned",
+          "extract": null
+        }
+      ]
     }
   ]
 }
