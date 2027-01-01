@@ -1,48 +1,253 @@
+# CI（docs/OBSERVABILITY_AND_CI_SPEC_V1.md §3.2，Track CI-1）。
+#
+#   static-gates ─┬─> rust-tests ───┐
+#   changes ──────┴─> release-build ┴─> ci-summary（分支保护唯一必过检查名）
+#
+# * static-gates：纯 Python、秒级门禁，永远跑，先失败先反馈。
+# * changes：按 PATH_FILTERS 分流；纯改文档 / 语料时不白编 Rust。过滤规则只在本文件写一次，
+#   由 scripts/ci/verify_ci_path_filters.py 同时负责「覆盖率校验」和「运行时分类」。
+# * 全部第三方 Action 钉 40 位 commit SHA（行尾注释为对应 tag）；工具链直接用 runner 自带的 rustup。
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
-  check:
+  static-gates:
+    name: static-gates
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      # 纯 Python、秒级的机械门禁放在 cargo 之前，先失败先反馈。
       - name: Architecture gates self-test
         run: python3 scripts/ci/verify_architecture_gates.py --self-test
       - name: Architecture gates (strict ratchet)
         run: python3 scripts/ci/verify_architecture_gates.py --strict-ratchet
+      - name: Stability locks self-test
+        run: python3 scripts/ci/verify_stability_locks.py --self-test
+      - name: Stability locks (PlcErrorCode + MCP tools, append-only)
+        run: python3 scripts/ci/verify_stability_locks.py
+      - name: CI path filters self-test
+        run: python3 scripts/ci/verify_ci_path_filters.py --self-test
+      - name: CI path filters cover every directory
+        run: python3 scripts/ci/verify_ci_path_filters.py
+      - name: CI script unit tests
+        run: python3 -m unittest discover -s scripts/ci/tests -v
       - name: Corpus manifest & license guard
         run: python3 corpus/fetch_corpus.py --verify-manifest
       - name: Corpus tooling unit tests (offline)
         run: python3 -m unittest discover -s corpus/tests -v
-      - uses: dtolnay/rust-toolchain@stable
+
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      corpus: ${{ steps.filter.outputs.corpus }}
+      tooling: ${{ steps.filter.outputs.tooling }}
+      docs: ${{ steps.filter.outputs.docs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          # 唯一的过滤声明（verify_ci_path_filters.py 直接解析本块）。
+          # 新增顶级目录 / crate 时必须同步更新，否则 static-gates 会失败。
+          PATH_FILTERS: |
+            rust:
+              - "crates/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "deny.toml"
+              - "rust-toolchain"
+              - "rust-toolchain.toml"
+              - ".cargo/**"
+              - "tests/**"
+              - ".github/workflows/ci.yml"
+            corpus:
+              - "corpus/**"
+              - "tests/fixtures/**"
+            tooling:
+              - ".github/**"
+              - "scripts/**"
+            docs:
+              - "docs/**"
+              - "*.md"
+              - "LICENSE"
+              - ".gitignore"
+        run: |
+          set -euo pipefail
+          base=""
+          case "$EVENT_NAME" in
+            pull_request) base="$PR_BASE_SHA" ;;
+            push) base="$PUSH_BEFORE_SHA" ;;
+          esac
+          if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "::notice::no usable diff base for '$EVENT_NAME'; every path-filtered job runs"
+            python3 scripts/ci/verify_ci_path_filters.py --classify --all --github-output "$GITHUB_OUTPUT"
+          else
+            git diff --name-only "$base" HEAD > "$RUNNER_TEMP/changed-files.txt"
+            echo "changed files since ${base}: $(wc -l < "$RUNNER_TEMP/changed-files.txt")"
+            python3 scripts/ci/verify_ci_path_filters.py --classify \
+              --changed-files "$RUNNER_TEMP/changed-files.txt" --github-output "$GITHUB_OUTPUT"
+          fi
+
+  rust-tests:
+    name: rust-tests
+    needs: [static-gates, changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+          rustc -Vv
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        with:
+          tool: cargo-nextest
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (js-vm)
         run: cargo clippy -p plc-vm -p plc-cli --all-targets --features js-vm -- -D warnings
-      - name: Test
-        run: cargo test --workspace
-      - name: Test (js-vm)
-        run: cargo test -p plc-vm -p plc-cli --features js-vm
+      - name: Test (nextest)
+        timeout-minutes: 20
+        run: cargo nextest run --workspace --no-fail-fast
+      - name: Test (nextest, js-vm)
+        timeout-minutes: 25
+        run: cargo nextest run -p plc-vm -p plc-cli --features js-vm --no-fail-fast
+      - name: Doc tests
+        timeout-minutes: 15
+        run: cargo test --workspace --doc
+
+  release-build:
+    name: release-build
+    needs: [static-gates, changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # 发布包体积门禁（§3.2-5）：阈值 = 实测体积 + 充足余量，Job Summary 每次打印实测值与余量。
+      # 调阈值前先看最近一次 summary 的实测字节数，严禁拍脑袋收紧到必红。
+      # 实测（run 53093273022 @ d97c260，x86_64-unknown-linux-gnu）：
+      #   default = 19,300,136 B (18.41 MiB) -> 上限 32 MiB（spec 默认值，余量 ~42%）
+      #   js-vm   = 32,842,720 B (31.32 MiB) -> 上限 40 MiB（取整 32 MiB + 25%，余量 ~22%）
+      SIZE_CAP_DEFAULT_MIB: "32"
+      SIZE_CAP_JS_VM_MIB: "40"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -Vv
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build release CLI (default, no js-vm)
-        run: cargo build --release --bin maiyulao-plc
+        run: |
+          cargo build --release --bin maiyulao-plc
+          cp target/release/maiyulao-plc "$RUNNER_TEMP/maiyulao-plc-default"
       - name: Build release CLI (js-vm enabled)
-        run: cargo build --release --bin maiyulao-plc --features js-vm
+        run: |
+          cargo build --release -p plc-cli --bin maiyulao-plc --features js-vm
+          cp target/release/maiyulao-plc "$RUNNER_TEMP/maiyulao-plc-js-vm"
+      - name: Smoke test release binaries
+        run: |
+          "$RUNNER_TEMP/maiyulao-plc-default" --version
+          "$RUNNER_TEMP/maiyulao-plc-js-vm" --version
+      - name: Release size gate
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          tmp = os.environ["RUNNER_TEMP"]
+          rows, failed = [], False
+          for label, name, cap_env in (
+              ("default", "maiyulao-plc-default", "SIZE_CAP_DEFAULT_MIB"),
+              ("js-vm", "maiyulao-plc-js-vm", "SIZE_CAP_JS_VM_MIB"),
+          ):
+              size = os.path.getsize(os.path.join(tmp, name))
+              cap = int(os.environ[cap_env]) * 1024 * 1024
+              ok = size <= cap
+              failed |= not ok
+              headroom = 100.0 * (cap - size) / cap
+              rows.append(f"| {label} | {size:,} | {size / 1048576:.2f} | {cap // 1048576} | {headroom:.1f}% | {'ok' if ok else '**OVER CAP**'} |")
+              print(f"{label}: {size} bytes ({size / 1048576:.2f} MiB), cap {cap // 1048576} MiB -> {'ok' if ok else 'OVER CAP'}")
+              if not ok:
+                  print(f"::error::release CLI ({label}) is {size} bytes, over the {cap // 1048576} MiB cap")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("### Release CLI size gate (x86_64-unknown-linux-gnu)\n\n")
+              fh.write("| build | bytes | MiB | cap (MiB) | headroom | status |\n|---|---:|---:|---:|---:|---|\n")
+              fh.write("\n".join(rows) + "\n")
+          sys.exit(1 if failed else 0)
+          PY
+
+  ci-summary:
+    name: ci-summary
+    if: always()
+    needs: [static-gates, changes, rust-tests, release-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Aggregate job results
+        shell: bash
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          rust_changed = needs.get("changes", {}).get("outputs", {}).get("rust") == "true"
+          problems, rows = [], []
+          for job in ("static-gates", "changes", "rust-tests", "release-build"):
+              result = needs.get(job, {}).get("result", "missing")
+              rows.append(f"| {job} | {result} |")
+              if result in ("failure", "cancelled", "missing"):
+                  problems.append(f"{job}: {result}")
+              elif job in ("static-gates", "changes") and result != "success":
+                  problems.append(f"{job} must always run, got {result}")
+              elif job in ("rust-tests", "release-build") and rust_changed and result != "success":
+                  problems.append(f"{job} is required for Rust changes, got {result}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(f"### CI summary (rust changed: {rust_changed})\n\n| job | result |\n|---|---|\n")
+              fh.write("\n".join(rows) + "\n")
+          for p in problems:
+              print(f"::error::{p}")
+          print("ci-summary:", "FAILED" if problems else "OK", rows)
+          sys.exit(1 if problems else 0)
+          PY

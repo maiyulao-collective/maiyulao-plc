@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "description": "Corpus gate pass-count baseline (docs/OBSERVABILITY_AND_CI_SPEC_V1.md §3.4). Pass counts may only stay equal or go up; corpus-gates.yml fails on a regression under workflow_dispatch / --strict and warns otherwise. Raise these numbers in the same PR that improves them.",
+  "source": {
+    "workflow": ".github/workflows/corpus-gates.yml",
+    "run_id": 53084746108,
+    "run_url": "https://github.com/maiyulao-collective/maiyulao-plc/actions/runs/53084746108",
+    "commit": "5c0b1c54f3daee07fbba06133b6b2dce60a37802",
+    "recorded": "2027-01-01",
+    "ironplc_version": "0.267.0",
+    "ironplc_profile": "codesys",
+    "cli_features": "default (no js-vm): L5 reports decompiled_no_js_vm"
+  },
+  "files_selected": 15,
+  "pass": {
+    "L1": 15,
+    "L2": 14,
+    "L3": 2,
+    "L4": 6,
+    "L5": 0
+  },
+  "summary": {
+    "L1": {"pass": 15},
+    "L2": {"pass": 14, "skipped": 1},
+    "L3": {"fail": 6, "pass": 2, "skipped": 7},
+    "L4": {"checked_no_program": 1, "fail": 8, "pass": 6},
+    "L5": {"decompiled_no_js_vm": 14, "skipped": 1}
+  }
+}

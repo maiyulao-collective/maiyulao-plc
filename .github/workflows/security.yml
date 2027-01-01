@@ -1,0 +1,63 @@
+# 供应链安全门禁（docs/OBSERVABILITY_AND_CI_SPEC_V1.md §3.3，Track CI-1）。
+#
+# * cargo-deny：直接执行仓库根 deny.toml（licenses / bans / sources / advisories）。
+# * cargo-audit：RustSec 漏洞库二次核验（与 cargo-deny 互补双锁）。
+# 两个 job 都用 --locked，只审计已提交的 Cargo.lock；红了就如实修依赖，严禁靠 ignore 糊弄通过。
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
+      - ".github/workflows/security.yml"
+  schedule:
+    - cron: "41 4 * * 1" # 每周一 04:41 UTC（新 advisory 即使代码不动也会被发现）
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        with:
+          tool: cargo-deny
+      - name: cargo deny check licenses bans sources advisories
+        run: |
+          cargo deny --version
+          cargo deny --locked check licenses bans sources advisories
+
+  cargo-audit:
+    name: cargo-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        with:
+          tool: cargo-audit
+      - name: cargo audit (RustSec)
+        run: |
+          cargo audit --version
+          cargo audit --deny unsound
