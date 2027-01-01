@@ -148,10 +148,12 @@ fn write_tags(out: &mut XmlOut, tags: &[ProjTag], budget: &mut FuelBudget) -> Re
     for tag in tags {
         budget.consume(1, "export L5X tag")?;
         let bag = tag.extensions.get("l5x:Tag");
-        let mut attrs = vec![
-            ("Name".to_string(), tag.name.clone()),
-            ("DataType".to_string(), tag.data_type.clone()),
-        ];
+        let mut attrs = vec![("Name".to_string(), tag.name.clone())];
+        // A tag the importer could not type (e.g. an alias of an I/O member)
+        // had no `DataType` in the source: never invent an empty one.
+        if !tag.data_type.is_empty() {
+            attrs.push(("DataType".to_string(), tag.data_type.clone()));
+        }
         if let Some(b) = bag {
             attrs.extend(
                 b.attrs

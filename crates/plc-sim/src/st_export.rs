@@ -17,6 +17,13 @@
 //!   Rungs with several outputs latch intermediate power flow into generated
 //!   `BOOL` helpers so later writes inside the rung cannot change earlier
 //!   conditions (matching the left-to-right evaluator).
+//! * Rockwell Logix predefined structures used by an L5X project without a user
+//!   definition are declared first: `TIMER` / `COUNTER` / `CONTROL` become
+//!   `TYPE ... STRUCT` with their documented members (info
+//!   `ST_EXPORT_LOGIX_BUILTIN_TYPE`); predefined types without an IEC layout
+//!   (`MESSAGE`, `PID`, motion / alarm types, ...) are kept by name, marked with
+//!   a `TODO` comment and rejected with a structured warning
+//!   (`ST_EXPORT_LOGIX_TYPE_UNMAPPED`) instead of being silently mistyped.
 //! * LD function blocks, FBD, SFC and IL bodies cannot be lowered: they become
 //!   `(* TODO: unsupported ... *)` comments that keep the original content, and a
 //!   warning is recorded for each of them.
@@ -28,6 +35,9 @@ use plc_ir::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+
+mod logix;
+use logix::export_logix_builtin_types;
 
 /// Structured Text source plus every lossy-export warning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +68,7 @@ pub fn export_project_st_with_warnings(project: &Project) -> StExport {
         );
     }
 
+    export_logix_builtin_types(project, &mut out, &mut warnings);
     for dt in &project.data_types {
         out.push('\n');
         export_data_type(dt, &mut out, &mut warnings);

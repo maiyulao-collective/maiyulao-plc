@@ -505,22 +505,30 @@ pub fn import_l5x_xml(xml: &str, fallback_name: &str) -> Result<Project, IoError
             project.name = name.to_string();
         }
         if let Some(tags) = ctrl.children().find(|n| n.tag_name().name() == "Tags") {
-            for t in tags.children().filter(|n| n.tag_name().name() == "Tag") {
-                if let Some(name) = t.attribute("Name") {
-                    project.global_tags.push(Tag {
-                        name: name.to_string(),
-                        data_type: t.attribute("DataType").unwrap_or("UNKNOWN").to_string(),
-                        scope: VarScope::Global,
-                        address: None,
-                        initial_value: None,
-                        comment: t
-                            .children()
-                            .find(|c| c.tag_name().name() == "Description")
-                            .map(collect_xml_text)
-                            .filter(|s| !s.is_empty()),
-                    });
-                }
-            }
+            let nodes = l5x_tag_nodes(tags);
+            project.global_tags = nodes
+                .iter()
+                .map(|(name, t)| Tag {
+                    name: name.to_string(),
+                    data_type: l5x_data_type(*t).unwrap_or_default().to_string(),
+                    scope: VarScope::Global,
+                    address: None,
+                    initial_value: None,
+                    comment: t
+                        .children()
+                        .find(|c| c.tag_name().name() == "Description")
+                        .map(collect_xml_text)
+                        .filter(|s| !s.is_empty()),
+                })
+                .collect();
+            let known = project.global_tags.clone();
+            resolve_l5x_tag_types(
+                &mut project.global_tags,
+                &nodes,
+                &known,
+                "global_tags",
+                &mut project.warnings,
+            );
         }
     }
 
@@ -531,18 +539,28 @@ pub fn import_l5x_xml(xml: &str, fallback_name: &str) -> Result<Project, IoError
         let prog_name = prog.attribute("Name").unwrap_or("Program").to_string();
         let mut local_tags = Vec::new();
         if let Some(tags) = prog.children().find(|n| n.tag_name().name() == "Tags") {
-            for t in tags.children().filter(|n| n.tag_name().name() == "Tag") {
-                if let Some(name) = t.attribute("Name") {
-                    local_tags.push(Tag {
-                        name: name.to_string(),
-                        data_type: t.attribute("DataType").unwrap_or("UNKNOWN").to_string(),
-                        scope: VarScope::Local,
-                        address: None,
-                        initial_value: None,
-                        comment: None,
-                    });
-                }
-            }
+            let nodes = l5x_tag_nodes(tags);
+            local_tags = nodes
+                .iter()
+                .map(|(name, t)| Tag {
+                    name: name.to_string(),
+                    data_type: l5x_data_type(*t).unwrap_or_default().to_string(),
+                    scope: VarScope::Local,
+                    address: None,
+                    initial_value: None,
+                    comment: None,
+                })
+                .collect();
+            // Program-scoped names shadow controller-scoped ones (Logix scoping).
+            let mut known = local_tags.clone();
+            known.extend(project.global_tags.iter().cloned());
+            resolve_l5x_tag_types(
+                &mut local_tags,
+                &nodes,
+                &known,
+                &format!("program:{prog_name}/tags"),
+                &mut project.warnings,
+            );
         }
         if let Some(routines) = prog.children().find(|n| n.tag_name().name() == "Routines") {
             for r in routines
@@ -638,6 +656,81 @@ pub fn import_l5x_xml(xml: &str, fallback_name: &str) -> Result<Project, IoError
         }
     }
     Ok(project)
+}
+
+/// `(Name, node)` of every named `<Tag>` in an L5X `<Tags>` section.
+fn l5x_tag_nodes<'a, 'i>(tags: Node<'a, 'i>) -> Vec<(&'a str, Node<'a, 'i>)> {
+    tags.children()
+        .filter(|n| n.tag_name().name() == "Tag")
+        .filter_map(|t| t.attribute("Name").map(|name| (name, t)))
+        .collect()
+}
+
+/// The `DataType` of an L5X element. Studio 5000 writes `DataType`; some
+/// third-party exporters (e.g. printable L5X generators) write `Datatype`, so
+/// the attribute name is matched case-insensitively. Blank values count as absent.
+fn l5x_data_type<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    node.attribute("DataType")
+        .or_else(|| {
+            node.attributes()
+                .find(|a| a.name().eq_ignore_ascii_case("DataType"))
+                .map(|a| a.value())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Give every L5X tag without a `DataType` an honest type instead of a fake
+/// `UNKNOWN` placeholder: an alias of a whole tag takes that tag's type
+/// (`L5X_TAG_ALIAS_FLATTENED`); any other tag keeps an empty type and is
+/// reported (`L5X_TAG_TYPE_MISSING`), so exporters flag it too.
+fn resolve_l5x_tag_types(
+    tags: &mut [Tag],
+    nodes: &[(&str, Node<'_, '_>)],
+    known: &[Tag],
+    scope_path: &str,
+    warnings: &mut Vec<ConversionWarning>,
+) {
+    for (tag, (_, node)) in tags.iter_mut().zip(nodes) {
+        if !tag.data_type.is_empty() {
+            continue;
+        }
+        let path = format!("{scope_path}/{}", tag.name);
+        let alias = node
+            .attribute("AliasFor")
+            .map(str::trim)
+            .filter(|a| !a.is_empty());
+        let Some(alias) = alias else {
+            warnings.push(ConversionWarning::warn(
+                "L5X_TAG_TYPE_MISSING",
+                path,
+                "tag has no DataType attribute; its type is left empty",
+            ));
+            continue;
+        };
+        let target = known
+            .iter()
+            .filter(|k| !k.data_type.is_empty())
+            .find(|k| k.name.eq_ignore_ascii_case(alias))
+            .map(|k| k.data_type.clone());
+        match target {
+            Some(data_type) => {
+                warnings.push(ConversionWarning::warn(
+                    "L5X_TAG_ALIAS_FLATTENED",
+                    path,
+                    format!("alias for '{alias}' imported as a separate tag of type {data_type}"),
+                ));
+                tag.data_type = data_type;
+            }
+            None => warnings.push(ConversionWarning::warn(
+                "L5X_TAG_TYPE_MISSING",
+                path,
+                format!(
+                    "alias for '{alias}' (a member, I/O point or unknown tag) has no resolvable DataType; its type is left empty"
+                ),
+            )),
+        }
+    }
 }
 
 /// Join `<STContent><Line Number="n">` entries (sorted by `Number`) into ST source.
