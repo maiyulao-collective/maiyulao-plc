@@ -13,6 +13,7 @@
 mod fb;
 mod ironplc_vm;
 mod plant;
+mod semir;
 
 pub use fb::{
     parse_bool_literal, parse_int_literal, parse_time_ms, FbInputs, FbInstance, FbKind,
@@ -22,13 +23,15 @@ pub use ironplc_vm::{
     parse_dump_vars, run_st_with_ironplc, IronPlcRunOptions, IronPlcRunResult, ProcessOutcome,
 };
 pub use plant::PlantRule;
+pub use semir::{run_semir_scenario, SEMIR_ARENA_MAX_BYTES};
 
-use fb::{unsupported_reason, FbRuntime};
+use fb::{unsupported_reason, FbRuntime, ProcessImage};
 use plant::Plant;
 
 use plc_ir::{
-    base_tag_name, CoilKind, ContactKind, ConversionWarning, DataTypeDef, LdNode, Pou, PouBody,
-    PouKind, Project, Rung, Tag, VarScope,
+    base_tag_name, CoilKind, ContactKind, ConversionWarning, DataTypeDef, DialectProfile,
+    FuelBudget, LdNode, PlcError, PlcErrorCode, Pou, PouBody, PouKind, PrescanReport, Project,
+    Rung, Tag, VarScope,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,14 +116,21 @@ pub fn probe_ironplc() -> IronPlcProbe {
 ///
 /// Updates coil outputs in `state` in left-to-right rung order. This stateless
 /// helper has no cross-scan memory, so function blocks pass power through
-/// without side effects; use [`LdSimulator`] / [`run_ld_scenario`] for stateful
-/// timers, counters and bistables.
+/// without side effects; use [`LdSimulator`] / [`run_ld_scenario_budgeted`] /
+/// [`run_semir_scenario`] for stateful timers, counters and bistables.
 ///
 /// Edge contacts have no cross-scan memory here (`RisingEdge` behaves like
 /// `XIC`, `FallingEdge` like `XIO`); use [`eval_rung_bool_with_edges`] for real
 /// edge detection.
-pub fn eval_rung_bool(rung: &Rung, state: &mut BTreeMap<String, bool>) -> bool {
-    eval_node(&rung.root, true, state, None, None)
+///
+/// Every visited node charges one step of `budget` and the rung nesting depth
+/// is bounded by `budget.max_depth`; exhaustion returns `BUDGET_EXCEEDED`.
+pub fn eval_rung_bool(
+    rung: &Rung,
+    state: &mut BTreeMap<String, bool>,
+    budget: &mut FuelBudget,
+) -> Result<bool, PlcError> {
+    eval_node(&rung.root, true, state, None, None, 0, budget)
 }
 
 /// Evaluate one Boolean Ladder rung with real cross-scan edge memory.
@@ -129,12 +139,55 @@ pub fn eval_rung_bool(rung: &Rung, state: &mut BTreeMap<String, bool>) -> bool {
 /// scan (missing tags count as `FALSE`). A `RisingEdge` contact passes power
 /// only when its operand is `TRUE` now and was `FALSE` in `prev_tags`; a
 /// `FallingEdge` contact only when it is `FALSE` now and was `TRUE` before.
+/// Budget metering as in [`eval_rung_bool`].
 pub fn eval_rung_bool_with_edges(
     rung: &Rung,
     state: &mut BTreeMap<String, bool>,
     prev_tags: &BTreeMap<String, bool>,
-) -> bool {
-    eval_node(&rung.root, true, state, Some(prev_tags), None)
+    budget: &mut FuelBudget,
+) -> Result<bool, PlcError> {
+    eval_node(&rung.root, true, state, Some(prev_tags), None, 0, budget)
+}
+
+/// Legacy name-keyed process image (Boolean map + numeric map).
+struct LegacyImage<'a> {
+    state: &'a mut BTreeMap<String, bool>,
+    values: &'a mut BTreeMap<String, i64>,
+}
+
+impl ProcessImage for LegacyImage<'_> {
+    fn read_bool(&self, operand: &str) -> Result<Option<bool>, PlcError> {
+        let key = operand.trim();
+        Ok(self
+            .state
+            .get(key)
+            .copied()
+            .or_else(|| self.values.get(key).map(|v| *v != 0)))
+    }
+
+    fn read_int(&self, operand: &str) -> Result<Option<i64>, PlcError> {
+        Ok(self.values.get(operand.trim()).copied())
+    }
+
+    fn write_bool(&mut self, operand: &str, value: bool) -> Result<(), PlcError> {
+        self.state.insert(operand.to_string(), value);
+        Ok(())
+    }
+
+    fn write_int(&mut self, operand: &str, value: i64) -> Result<(), PlcError> {
+        self.values.insert(operand.to_string(), value);
+        Ok(())
+    }
+
+    fn instance_key(&self, id: &str, instance: Option<&str>) -> String {
+        instance.map_or_else(|| format!("#{id}"), str::to_string)
+    }
+}
+
+/// Function block context of the legacy evaluator.
+struct FbCtx<'a> {
+    rt: &'a mut FbRuntime,
+    values: &'a mut BTreeMap<String, i64>,
 }
 
 fn eval_node(
@@ -142,24 +195,44 @@ fn eval_node(
     power_in: bool,
     state: &mut BTreeMap<String, bool>,
     prev: Option<&BTreeMap<String, bool>>,
-    mut rt: Option<&mut FbRuntime>,
-) -> bool {
-    match node {
+    mut fb: Option<&mut FbCtx<'_>>,
+    depth: usize,
+    budget: &mut FuelBudget,
+) -> Result<bool, PlcError> {
+    budget.check_depth(depth, "eval_rung")?;
+    budget.consume(1, "eval_rung node")?;
+    Ok(match node {
         LdNode::Empty => power_in,
         LdNode::Series { items } => {
             let mut power = power_in;
             for item in items {
-                power = eval_node(item, power, state, prev, rt.as_deref_mut());
+                power = eval_node(
+                    item,
+                    power,
+                    state,
+                    prev,
+                    fb.as_deref_mut(),
+                    depth + 1,
+                    budget,
+                )?;
             }
             power
         }
         LdNode::Parallel { branches } => {
             if branches.is_empty() {
-                return power_in;
+                return Ok(power_in);
             }
             let mut any_on = false;
             for br in branches {
-                if eval_node(br, power_in, state, prev, rt.as_deref_mut()) {
+                if eval_node(
+                    br,
+                    power_in,
+                    state,
+                    prev,
+                    fb.as_deref_mut(),
+                    depth + 1,
+                    budget,
+                )? {
                     any_on = true;
                 }
             }
@@ -212,19 +285,25 @@ fn eval_node(
             instance,
             inputs,
             outputs,
-        } => match rt {
-            Some(rt) => rt.call_block(
-                id,
-                name,
-                instance.as_deref(),
-                inputs,
-                outputs,
-                power_in,
-                state,
-            ),
+        } => match fb {
+            Some(ctx) => {
+                let mut image = LegacyImage {
+                    state,
+                    values: &mut *ctx.values,
+                };
+                ctx.rt.call_block(
+                    id,
+                    name,
+                    instance.as_deref(),
+                    inputs,
+                    outputs,
+                    power_in,
+                    &mut image,
+                )?
+            }
             None => power_in,
         },
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -241,12 +320,17 @@ fn eval_node(
 /// Named block instances publish their outputs as `<inst>.Q` (`<inst>.Q1` for
 /// `RS`/`SR`) in the Boolean image and `<inst>.ET` (ms) / `<inst>.CV` in the
 /// numeric image, so contacts such as `XIC(T1.Q)` and expectations can use them.
+///
+/// This engine walks the `plc_ir::Rung` tree of a plain `Project`; the
+/// architecture-conformant path (`SemIR -> lower_to_exec() -> ExecIR`, cycle-0
+/// prescan, `MemoryArena`) is [`run_semir_scenario`].
 #[derive(Debug, Clone)]
 pub struct LdSimulator<'a> {
     rungs: &'a [Rung],
     state: BTreeMap<String, bool>,
     prev: BTreeMap<String, bool>,
     rt: FbRuntime,
+    values: BTreeMap<String, i64>,
     time_ms: u64,
 }
 
@@ -261,10 +345,8 @@ impl<'a> LdSimulator<'a> {
             rungs,
             prev: initial.clone(),
             state: initial,
-            rt: FbRuntime {
-                values: initial_values,
-                ..FbRuntime::default()
-            },
+            rt: FbRuntime::default(),
+            values: initial_values,
             time_ms: 0,
         }
     }
@@ -276,24 +358,36 @@ impl<'a> LdSimulator<'a> {
 
     /// Write a numeric tag (e.g. a `PV`/`PT` source) before the next scan.
     pub fn set_value(&mut self, tag: impl Into<String>, value: i64) {
-        self.rt.values.insert(tag.into(), value);
+        self.values.insert(tag.into(), value);
     }
 
     /// Execute one scan `dt_ms` milliseconds after the previous one.
-    pub fn scan(&mut self, dt_ms: u64) {
+    ///
+    /// Charges one step per scan plus one per visited rung node. On
+    /// `BUDGET_EXCEEDED` the scan is abandoned midway: the engine state must be
+    /// treated as torn and the run aborted (the clock has already advanced).
+    pub fn scan(&mut self, dt_ms: u64, budget: &mut FuelBudget) -> Result<(), PlcError> {
+        budget.consume(1, "LdSimulator::scan")?;
         self.time_ms = self.time_ms.saturating_add(dt_ms);
         self.rt.scan = self.rt.scan.saturating_add(1);
         self.rt.dt_ms = dt_ms;
+        let mut ctx = FbCtx {
+            rt: &mut self.rt,
+            values: &mut self.values,
+        };
         for rung in self.rungs {
             eval_node(
                 &rung.root,
                 true,
                 &mut self.state,
                 Some(&self.prev),
-                Some(&mut self.rt),
-            );
+                Some(&mut ctx),
+                0,
+                budget,
+            )?;
         }
         self.prev = self.state.clone();
+        Ok(())
     }
 
     /// Boolean process image.
@@ -303,7 +397,7 @@ impl<'a> LdSimulator<'a> {
 
     /// Numeric process image.
     pub fn values(&self) -> &BTreeMap<String, i64> {
-        &self.rt.values
+        &self.values
     }
 
     /// Function block instances keyed by instance name (`#<id>` when anonymous).
@@ -359,6 +453,23 @@ pub struct ScanStep {
     /// Numeric values asserted after this scan (`T1.ET` in ms, `C1.CV`, ...).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expect_values: BTreeMap<String, i64>,
+    /// Optional Logix asynchronous mid-scan input refreshes (hook of the
+    /// `latch_inputs` phase): applied by [`run_semir_scenario`] right before
+    /// the given rung only when the dialect's I/O is `AsyncMidScan`
+    /// (`rockwell_logix`); every other dialect / engine ignores them with a warning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub async_inputs: Vec<AsyncInput>,
+}
+
+/// One asynchronous (mid-scan) input refresh of a Logix controller.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsyncInput {
+    /// 0-based rung index of the POU before which the refresh lands; an index
+    /// past the last rung lands after the last rung (before `commit_outputs`).
+    pub before_rung: usize,
+    /// Tag values written by the refresh.
+    #[serde(default)]
+    pub inputs: BTreeMap<String, bool>,
 }
 
 /// Serializable multi-scan stimulus scenario for one Ladder POU.
@@ -443,7 +554,14 @@ pub struct ScanTrace {
     pub plant_writes: BTreeMap<String, bool>,
 }
 
-/// Outcome of [`run_ld_scenario`].
+/// Honest verification tier: the built-in deterministic simulator ran.
+pub const VERIFIED_BY_PLC_SIM: &str = "plc_sim";
+/// Honest verification tier: a real `ironplcc` executable ran on the artifact.
+pub const VERIFIED_BY_IRONPLCC: &str = "ironplcc";
+/// Honest verification tier: a real `ironplcvm` executable ran on the artifact.
+pub const VERIFIED_BY_IRONPLCVM: &str = "ironplcvm";
+
+/// Outcome of [`run_semir_scenario`] / [`run_ld_scenario_budgeted`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioReport {
     pub pou: String,
@@ -459,6 +577,19 @@ pub struct ScenarioReport {
     /// Non-fatal notes (unknown expectation tags, pass-through blocks, ...).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Dialect whose scan semantics were applied (`None` for the legacy
+    /// dialect-less `run_ld_scenario` engine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<DialectProfile>,
+    /// What the cycle-0 `prescan(dialect)` did (`ExecIR` engine only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prescan: Option<PrescanReport>,
+    /// Tools that really executed this verification (`"plc_sim"` here).
+    #[serde(default)]
+    pub verified_by: Vec<String>,
+    /// Always `false`: no vendor IDE (TIA Portal / Studio 5000 / TwinCAT) was involved.
+    #[serde(default)]
+    pub vendor_ide_tested: bool,
 }
 
 /// Reasons a scenario cannot be executed at all.
@@ -466,8 +597,22 @@ pub struct ScenarioReport {
 pub enum ScenarioError {
     #[error("POU '{0}' not found in project")]
     PouNotFound(String),
-    #[error("POU '{pou}' has a {body} body; run_ld_scenario only simulates Ladder (LD) POUs")]
+    #[error("POU '{pou}' has a {body} body; the scenario runner only simulates Ladder (LD) POUs")]
     NotLadder { pou: String, body: String },
+    /// Canonical workspace error (`BUDGET_EXCEEDED`, `INVALID_ARGS`, ...).
+    #[error(transparent)]
+    Plc(#[from] PlcError),
+}
+
+impl ScenarioError {
+    /// The canonical `plc_ir` error code of this failure.
+    pub fn code(&self) -> PlcErrorCode {
+        match self {
+            Self::PouNotFound(_) => PlcErrorCode::InvalidArgs,
+            Self::NotLadder { .. } => PlcErrorCode::UnsupportedConstruct,
+            Self::Plc(e) => e.code,
+        }
+    }
 }
 
 fn body_kind_name(body: &PouBody) -> &'static str {
@@ -478,15 +623,6 @@ fn body_kind_name(body: &PouBody) -> &'static str {
         PouBody::StructuredText(_) => "Structured Text",
         PouBody::InstructionList(_) => "Instruction List",
         PouBody::Empty => "empty",
-    }
-}
-
-fn count_blocks(node: &LdNode) -> usize {
-    match node {
-        LdNode::Series { items } => items.iter().map(count_blocks).sum(),
-        LdNode::Parallel { branches } => branches.iter().map(count_blocks).sum(),
-        LdNode::Block { .. } => 1,
-        _ => 0,
     }
 }
 
@@ -508,36 +644,19 @@ fn collect_unsupported_blocks(node: &LdNode, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// Execute a multi-scan stimulus scenario against one Ladder POU.
+/// Static, pre-run scenario diagnostics shared by both scenario engines.
 ///
-/// Every scan: advance the virtual clock by the scan's `dt_ms` (scenario
-/// default, else [`DEFAULT_DT_MS`]), apply `inputs` / `input_values`, evaluate
-/// all rungs in order with real edge memory and stateful standard function
-/// blocks ([`LdSimulator`]), check `expect` / `expect_values`, snapshot the
-/// trace, then let `plant_rules` write their feedback for the next scan. All
-/// scans are executed even after a failure so the trace stays complete.
-///
-/// Unknown function blocks keep passing power through and are reported in
-/// `warnings`.
-pub fn run_ld_scenario(
-    project: &Project,
+/// `known` holds the base names referenced by the POU (already passed through
+/// `norm`); `norm` is the identifier key function of the engine (identity for
+/// the legacy name-keyed image, IEC case folding for the `ExecIR` engine).
+pub(crate) fn scenario_static_warnings(
+    pou_name: &str,
+    rungs: &[Rung],
+    mut known: BTreeSet<String>,
     scenario: &Scenario,
-) -> Result<ScenarioReport, ScenarioError> {
-    let pou = project
-        .pous
-        .iter()
-        .find(|p| p.name == scenario.pou)
-        .ok_or_else(|| ScenarioError::PouNotFound(scenario.pou.clone()))?;
-    let rungs = match &pou.body {
-        PouBody::Ladder(rungs) => rungs,
-        other => {
-            return Err(ScenarioError::NotLadder {
-                pou: pou.name.clone(),
-                body: body_kind_name(other).to_string(),
-            })
-        }
-    };
-
+    norm: &dyn Fn(&str) -> String,
+) -> Vec<String> {
+    let base = |k: &str| base_tag_name(k).map(|b| norm(&b));
     let mut warnings = Vec::new();
     if scenario.scans.is_empty() {
         warnings.push("scenario has no scans; nothing was executed".to_string());
@@ -560,17 +679,14 @@ pub fn run_ld_scenario(
             }
         }
     }
-    let mut known = pou.collect_tag_refs().all();
-    known.extend(scenario.initial.keys().filter_map(|k| base_tag_name(k)));
-    known.extend(
-        scenario
-            .initial_values
-            .keys()
-            .filter_map(|k| base_tag_name(k)),
-    );
+    known.extend(scenario.initial.keys().filter_map(|k| base(k)));
+    known.extend(scenario.initial_values.keys().filter_map(|k| base(k)));
     for step in &scenario.scans {
-        known.extend(step.inputs.keys().filter_map(|k| base_tag_name(k)));
-        known.extend(step.input_values.keys().filter_map(|k| base_tag_name(k)));
+        known.extend(step.inputs.keys().filter_map(|k| base(k)));
+        known.extend(step.input_values.keys().filter_map(|k| base(k)));
+        for a in &step.async_inputs {
+            known.extend(a.inputs.keys().filter_map(|k| base(k)));
+        }
     }
     for (idx, rule) in scenario.plant_rules.iter().enumerate() {
         if !rule.is_valid() {
@@ -580,32 +696,99 @@ pub fn run_ld_scenario(
             ));
             continue;
         }
-        known.extend(base_tag_name(&rule.set));
+        known.extend(base(&rule.set));
     }
     for (idx, rule) in scenario.plant_rules.iter().enumerate() {
-        if rule.is_valid() && !base_tag_name(&rule.when).is_some_and(|b| known.contains(&b)) {
+        if rule.is_valid() && !base(&rule.when).is_some_and(|b| known.contains(&b)) {
             warnings.push(format!(
                 "{} watches tag '{}' that is not referenced by POU '{}' nor set by the scenario",
                 rule.label(idx),
                 rule.when.trim(),
-                pou.name
+                pou_name
             ));
         }
     }
     let mut unknown = BTreeSet::new();
     for step in &scenario.scans {
         for tag in step.expect.keys().chain(step.expect_values.keys()) {
-            let referenced = base_tag_name(tag).is_some_and(|b| known.contains(&b));
-            if !referenced {
+            let referenced = base(tag).is_some_and(|b| known.contains(&b));
+            let absolute = tag.trim_start().starts_with('%');
+            if !referenced && !absolute {
                 unknown.insert(tag.clone());
             }
         }
     }
     for tag in unknown {
         warnings.push(format!(
-            "expected tag '{tag}' is not referenced by POU '{}' nor set by the scenario",
-            pou.name
+            "expected tag '{tag}' is not referenced by POU '{pou_name}' nor set by the scenario"
         ));
+    }
+    warnings
+}
+
+/// Execute a multi-scan stimulus scenario against one Ladder POU with a
+/// default [`FuelBudget`].
+///
+/// **Compatibility shim** kept so existing callers (`plc-cli sim-run` /
+/// `plc_sim_run`) keep compiling unchanged; it only forwards to
+/// [`run_ld_scenario_budgeted`] with `FuelBudget::default()`. New code must
+/// call [`run_semir_scenario`] (or at least [`run_ld_scenario_budgeted`]) with
+/// the request's own budget. Removing this shim is the last step of the
+/// Wave 2 G5 migration (it is the only remaining `run_*scenario` entry point
+/// without `&mut FuelBudget`).
+pub fn run_ld_scenario(
+    project: &Project,
+    scenario: &Scenario,
+) -> Result<ScenarioReport, ScenarioError> {
+    run_ld_scenario_budgeted(project, scenario, &mut FuelBudget::default())
+}
+
+/// Execute a multi-scan stimulus scenario against one Ladder POU.
+///
+/// Every scan: advance the virtual clock by the scan's `dt_ms` (scenario
+/// default, else [`DEFAULT_DT_MS`]), apply `inputs` / `input_values`, evaluate
+/// all rungs in order with real edge memory and stateful standard function
+/// blocks ([`LdSimulator`]), check `expect` / `expect_values`, snapshot the
+/// trace, then let `plant_rules` write their feedback for the next scan. All
+/// scans are executed even after a failure so the trace stays complete.
+///
+/// Unknown function blocks keep passing power through and are reported in
+/// `warnings`. Every scan, rung node and plant rule charges `budget`;
+/// exhaustion aborts the run with `ScenarioError::Plc(BUDGET_EXCEEDED)`.
+///
+/// This legacy engine walks a plain `Project` tree and has no prescan /
+/// `MemoryArena`; see [`run_semir_scenario`] for the `ExecIR` scan cycle.
+pub fn run_ld_scenario_budgeted(
+    project: &Project,
+    scenario: &Scenario,
+    budget: &mut FuelBudget,
+) -> Result<ScenarioReport, ScenarioError> {
+    let pou = project
+        .pous
+        .iter()
+        .find(|p| p.name == scenario.pou)
+        .ok_or_else(|| ScenarioError::PouNotFound(scenario.pou.clone()))?;
+    let rungs = match &pou.body {
+        PouBody::Ladder(rungs) => rungs,
+        other => {
+            return Err(ScenarioError::NotLadder {
+                pou: pou.name.clone(),
+                body: body_kind_name(other).to_string(),
+            })
+        }
+    };
+
+    let mut warnings = scenario_static_warnings(
+        &pou.name,
+        rungs,
+        pou.collect_tag_refs().all(),
+        scenario,
+        &|s: &str| s.to_string(),
+    );
+    if scenario.scans.iter().any(|s| !s.async_inputs.is_empty()) {
+        warnings.push(
+            "async_inputs (Logix asynchronous mid-scan I/O) are ignored by run_ld_scenario; use run_semir_scenario with the rockwell_logix dialect".to_string(),
+        );
     }
 
     let default_dt = scenario.dt_ms.unwrap_or(DEFAULT_DT_MS);
@@ -628,7 +811,7 @@ pub fn run_ld_scenario(
         for (tag, value) in &step.input_values {
             sim.set_value(tag.clone(), *value);
         }
-        sim.scan(dt_ms);
+        sim.scan(dt_ms, budget)?;
         let mut scan_ok = true;
         for (tag, expected) in &step.expect {
             let current = sim.state().get(tag).copied();
@@ -659,7 +842,12 @@ pub fn run_ld_scenario(
         if !scan_ok && failed_scan.is_none() {
             failed_scan = Some(scan);
         }
-        let plant_writes = plant.step(sim.state(), dt_ms);
+        let image = sim.state();
+        let plant_writes = plant.step(
+            &|tag: &str| Ok(image.get(tag).copied().unwrap_or(false)),
+            dt_ms,
+            budget,
+        )?;
         traces.push(ScanTrace {
             scan,
             inputs: step.inputs.clone(),
@@ -684,7 +872,20 @@ pub fn run_ld_scenario(
         value_mismatches,
         traces,
         warnings,
+        dialect: None,
+        prescan: None,
+        verified_by: vec![VERIFIED_BY_PLC_SIM.to_string()],
+        vendor_ide_tested: false,
     })
+}
+
+fn count_blocks(node: &LdNode) -> usize {
+    match node {
+        LdNode::Series { items } => items.iter().map(count_blocks).sum(),
+        LdNode::Parallel { branches } => branches.iter().map(count_blocks).sum(),
+        LdNode::Block { .. } => 1,
+        _ => 0,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1492,6 +1693,12 @@ pub struct IronPlcVerifyResult {
     pub stdout: String,
     pub stderr: String,
     pub detail: String,
+    /// `["ironplcc"]` only when `ironplcc check` really ran; empty otherwise.
+    #[serde(default)]
+    pub verified_by: Vec<String>,
+    /// Always `false`: no vendor IDE was involved.
+    #[serde(default)]
+    pub vendor_ide_tested: bool,
 }
 
 /// Check Structured Text with the real IronPLC compiler (`ironplcc check <file>.st`).
@@ -1513,6 +1720,8 @@ fn verify_st_with_probe(st_source: &str, probe: IronPlcProbe) -> IronPlcVerifyRe
         stdout: String::new(),
         stderr: String::new(),
         detail: probe.detail.clone(),
+        verified_by: Vec::new(),
+        vendor_ide_tested: false,
     };
     let compiler = match (probe.available, probe.compiler_path.as_deref()) {
         (true, Some(p)) => PathBuf::from(p),
@@ -1540,6 +1749,7 @@ fn verify_st_with_probe(st_source: &str, probe: IronPlcProbe) -> IronPlcVerifyRe
         Ok(out) => {
             result.exit_code = out.status.code();
             result.passed = Some(out.status.success());
+            result.verified_by.push(VERIFIED_BY_IRONPLCC.to_string());
             result.stdout = String::from_utf8_lossy(&out.stdout).into_owned();
             result.stderr = String::from_utf8_lossy(&out.stderr).into_owned();
             result.detail = format!("ran `{} check {}`", compiler.display(), file.path.display());
@@ -1683,17 +1893,17 @@ mod tests {
         // Scan 1: Start pressed -> Motor ON
         s.insert("Start".into(), true);
         s.insert("Stop".into(), false);
-        eval_rung_bool(&rung, &mut s);
+        eval_rung_bool(&rung, &mut s, &mut FuelBudget::default()).unwrap();
         assert_eq!(s.get("Motor"), Some(&true));
 
         // Scan 2: Start released -> sealed in via Motor
         s.insert("Start".into(), false);
-        eval_rung_bool(&rung, &mut s);
+        eval_rung_bool(&rung, &mut s, &mut FuelBudget::default()).unwrap();
         assert_eq!(s.get("Motor"), Some(&true));
 
         // Scan 3: Stop pressed -> Motor OFF
         s.insert("Stop".into(), true);
-        eval_rung_bool(&rung, &mut s);
+        eval_rung_bool(&rung, &mut s, &mut FuelBudget::default()).unwrap();
         assert_eq!(s.get("Motor"), Some(&false));
     }
 
@@ -1707,8 +1917,8 @@ mod tests {
             ],
         );
         let mut s = BTreeMap::from([("Btn".to_string(), true)]);
-        eval_rung_bool(&r, &mut s);
-        eval_rung_bool(&r, &mut s);
+        eval_rung_bool(&r, &mut s, &mut FuelBudget::default()).unwrap();
+        eval_rung_bool(&r, &mut s, &mut FuelBudget::default()).unwrap();
         assert_eq!(s.get("Pulse"), Some(&true));
     }
 
@@ -2113,6 +2323,8 @@ mod tests {
         assert_eq!(r.passed, None);
         assert_eq!(r.exit_code, None);
         assert!(r.detail.contains("NOT verified"), "{}", r.detail);
+        assert!(r.verified_by.is_empty(), "nothing ran, nothing verified");
+        assert!(!r.vendor_ide_tested);
     }
 
     #[test]

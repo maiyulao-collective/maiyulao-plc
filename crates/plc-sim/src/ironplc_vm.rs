@@ -5,7 +5,7 @@
 //! Nothing here is simulated: when either binary is missing the result says
 //! `available: false` and no step is reported as run.
 
-use crate::{probe_ironplc, IronPlcProbe, TempStFile};
+use crate::{probe_ironplc, IronPlcProbe, TempStFile, VERIFIED_BY_IRONPLCC, VERIFIED_BY_IRONPLCVM};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -69,6 +69,13 @@ pub struct IronPlcRunResult {
     /// Variables parsed from the real `--dump-vars` file (`NAME: VALUE` lines).
     pub variables: BTreeMap<String, String>,
     pub detail: String,
+    /// Tools whose process really started on this source (`"ironplcc"`,
+    /// then `"ironplcvm"`); empty when nothing ran.
+    #[serde(default)]
+    pub verified_by: Vec<String>,
+    /// Always `false`: no vendor IDE was involved.
+    #[serde(default)]
+    pub vendor_ide_tested: bool,
 }
 
 /// Compile Structured Text with the real `ironplcc compile` and execute it with
@@ -98,6 +105,8 @@ pub(crate) fn run_st_with_probe(
         scans: options.scans,
         variables: BTreeMap::new(),
         detail: String::new(),
+        verified_by: Vec::new(),
+        vendor_ide_tested: false,
     };
     let (compiler, vm) = match (
         probe.available,
@@ -137,6 +146,9 @@ pub(crate) fn run_st_with_probe(
         .arg("--output")
         .arg(&container.0);
     let compile = run_process(cc, timeout);
+    if compile.started {
+        result.verified_by.push(VERIFIED_BY_IRONPLCC.to_string());
+    }
     let compiled = compile.success && container.0.is_file();
     result.compiled = Some(compiled);
     let compile_failed_detail = if compile.success && !compiled {
@@ -161,6 +173,9 @@ pub(crate) fn run_st_with_probe(
         .arg("--dump-vars")
         .arg(&dump.0);
     let outcome = run_process(run, timeout);
+    if outcome.started {
+        result.verified_by.push(VERIFIED_BY_IRONPLCVM.to_string());
+    }
     result.ran = Some(outcome.success);
     // Variables are dumped on normal shutdown and after runtime errors alike.
     if let Ok(text) = fs::read_to_string(&dump.0) {

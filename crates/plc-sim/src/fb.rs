@@ -6,7 +6,7 @@
 //! Instance state (`Q`, `ET`, `CV`, edge memory) is kept across scans keyed by
 //! the block's instance name (or `#<block id>` when the block is anonymous).
 
-use plc_ir::PinBinding;
+use plc_ir::{PinBinding, PlcError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -459,37 +459,56 @@ pub(crate) fn unsupported_reason(name: &str, inputs: &[PinBinding]) -> Option<St
     None
 }
 
-/// Cross-scan runtime for standard function blocks plus the numeric image.
+/// Read / write access to a process image, abstracting over the legacy
+/// name-keyed maps ([`crate::LdSimulator`]) and the `MemoryArena` + slot table
+/// of the `ExecIR` engine ([`crate::run_semir_scenario`]).
+///
+/// Operands are passed exactly as written in the program (`Start`, `T1.PT`,
+/// `%MW0`, `%MW0.%X3`); each image resolves them under its own rules.
+pub(crate) trait ProcessImage {
+    /// Boolean value of `operand`; `None` when it is unknown to the image.
+    fn read_bool(&self, operand: &str) -> Result<Option<bool>, PlcError>;
+    /// Integer value of `operand`; `None` when it is unknown to the image.
+    fn read_int(&self, operand: &str) -> Result<Option<i64>, PlcError>;
+    fn write_bool(&mut self, operand: &str, value: bool) -> Result<(), PlcError>;
+    fn write_int(&mut self, operand: &str, value: i64) -> Result<(), PlcError>;
+    /// Canonical key of a function block instance (`#<id>` scheme when anonymous).
+    fn instance_key(&self, id: &str, instance: Option<&str>) -> String;
+}
+
+/// Cross-scan runtime for standard function blocks.
+///
+/// Every call updates the instance state inline, at the call site, so later
+/// rungs of the same scan read the new `Q` / `ET` / `CV` and a second call in
+/// the same scan really mutates the instance twice (with `dt = 0`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FbRuntime {
     pub instances: BTreeMap<String, FbInstance>,
-    /// Numeric process image (`PV`/`PT` sources, `ET`/`CV` outputs).
-    pub values: BTreeMap<String, i64>,
     pub scan: u64,
     pub dt_ms: u64,
     pub warnings: BTreeSet<String>,
 }
 
 impl FbRuntime {
-    /// Boolean pin operand: literal, process image tag, or non-zero numeric tag.
-    /// Unknown tags read as `FALSE`, exactly like contacts.
-    fn resolve_bool(&self, operand: &str, state: &BTreeMap<String, bool>) -> bool {
+    /// Boolean pin operand: literal or image value. Unknown tags read as
+    /// `FALSE`, exactly like contacts.
+    fn resolve_bool(&self, operand: &str, image: &dyn ProcessImage) -> Result<bool, PlcError> {
         if let Some(v) = parse_bool_literal(operand) {
-            return v;
+            return Ok(v);
         }
-        let key = operand.trim();
-        state
-            .get(key)
-            .copied()
-            .or_else(|| self.values.get(key).map(|v| *v != 0))
-            .unwrap_or(false)
+        Ok(image.read_bool(operand)?.unwrap_or(false))
     }
 
-    fn resolve_time(&mut self, operand: &str, ctx: &str) -> u64 {
-        match parse_time_ms(operand) {
+    fn resolve_time(
+        &mut self,
+        operand: &str,
+        ctx: &str,
+        image: &dyn ProcessImage,
+    ) -> Result<u64, PlcError> {
+        Ok(match parse_time_ms(operand) {
             Ok(ms) => ms,
-            Err(err) => match self.values.get(operand.trim()) {
-                Some(v) if *v >= 0 => *v as u64,
+            Err(err) => match image.read_int(operand)? {
+                Some(v) if v >= 0 => v.unsigned_abs(),
                 Some(v) => {
                     self.warnings.insert(format!(
                         "{ctx}: PT tag '{}' holds negative value {v}; using T#0ms",
@@ -503,15 +522,20 @@ impl FbRuntime {
                     0
                 }
             },
-        }
+        })
     }
 
-    fn resolve_int(&mut self, operand: &str, ctx: &str) -> i64 {
+    fn resolve_int(
+        &mut self,
+        operand: &str,
+        ctx: &str,
+        image: &dyn ProcessImage,
+    ) -> Result<i64, PlcError> {
         if let Some(v) = parse_int_literal(operand) {
-            return v;
+            return Ok(v);
         }
-        match self.values.get(operand.trim()) {
-            Some(v) => *v,
+        Ok(match image.read_int(operand)? {
+            Some(v) => v,
             None => {
                 self.warnings.insert(format!(
                     "{ctx}: cannot resolve PV '{}' (not an integer literal nor a numeric tag); using 0",
@@ -519,10 +543,10 @@ impl FbRuntime {
                 ));
                 0
             }
-        }
+        })
     }
 
-    /// Execute one LD block. Returns the power flow leaving the block.
+    /// Execute one LD block inline. Returns the power flow leaving the block.
     #[allow(clippy::too_many_arguments)]
     pub fn call_block(
         &mut self,
@@ -532,16 +556,16 @@ impl FbRuntime {
         inputs: &[PinBinding],
         outputs: &[PinBinding],
         power_in: bool,
-        state: &mut BTreeMap<String, bool>,
-    ) -> bool {
+        image: &mut dyn ProcessImage,
+    ) -> Result<bool, PlcError> {
         if unsupported_reason(name, inputs).is_some() {
-            return power_in;
+            return Ok(power_in);
         }
         let Some(kind) = FbKind::from_name(name) else {
-            return power_in;
+            return Ok(power_in);
         };
         let named = instance.map(str::trim).filter(|s| !s.is_empty());
-        let key = named.map_or_else(|| format!("#{id}"), str::to_string);
+        let key = image.instance_key(id, named);
         let ctx = format!("block {id} ({} {key})", kind.as_str());
 
         let mut fb_in = FbInputs {
@@ -554,15 +578,15 @@ impl FbRuntime {
             let p = pin.pin.trim().to_ascii_uppercase();
             if p == kind.primary_input() || p == "EN" {
                 // An explicitly bound primary input is ANDed with the rung power.
-                fb_in.main = fb_in.main && self.resolve_bool(&pin.operand, state);
+                fb_in.main = fb_in.main && self.resolve_bool(&pin.operand, image)?;
             } else if Some(p.as_str()) == kind.aux_input() {
-                fb_in.aux = self.resolve_bool(&pin.operand, state);
+                fb_in.aux = self.resolve_bool(&pin.operand, image)?;
             } else if Some(p.as_str()) == kind.preset_input() {
                 if kind.is_timer() {
-                    fb_in.pt_ms = self.resolve_time(&pin.operand, &ctx);
+                    fb_in.pt_ms = self.resolve_time(&pin.operand, &ctx, image)?;
                     pt_seen = true;
                 } else {
-                    fb_in.pv = self.resolve_int(&pin.operand, &ctx);
+                    fb_in.pv = self.resolve_int(&pin.operand, &ctx, image)?;
                     pv_seen = true;
                 }
             } else {
@@ -591,7 +615,7 @@ impl FbRuntime {
                 "{ctx}: instance '{key}' already used as {}; this call only passes power through",
                 inst.kind.as_str()
             ));
-            return power_in;
+            return Ok(power_in);
         }
         let q = inst.call(fb_in, self.scan, self.dt_ms);
         let numeric = inst
@@ -600,9 +624,9 @@ impl FbRuntime {
             .or(inst.cv);
 
         if let Some(name) = named {
-            state.insert(format!("{name}.{}", kind.bool_output()), q);
+            image.write_bool(&format!("{name}.{}", kind.bool_output()), q)?;
             if let (Some(out), Some(v)) = (kind.numeric_output(), numeric) {
-                self.values.insert(format!("{name}.{out}"), v);
+                image.write_int(&format!("{name}.{out}"), v)?;
             }
         }
         for pin in outputs {
@@ -612,12 +636,12 @@ impl FbRuntime {
                 continue;
             }
             if p == kind.bool_output() {
-                state.insert(target.to_string(), q);
+                image.write_bool(target, q)?;
             } else if p == "ENO" {
-                state.insert(target.to_string(), power_in);
+                image.write_bool(target, power_in)?;
             } else if Some(p.as_str()) == kind.numeric_output() {
                 if let Some(v) = numeric {
-                    self.values.insert(target.to_string(), v);
+                    image.write_int(target, v)?;
                 }
             } else {
                 self.warnings.insert(format!(
@@ -627,7 +651,7 @@ impl FbRuntime {
                 ));
             }
         }
-        q
+        Ok(q)
     }
 }
 
