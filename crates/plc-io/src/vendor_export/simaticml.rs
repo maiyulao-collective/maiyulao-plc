@@ -81,7 +81,7 @@ pub fn export_simaticml(ir: &ProjIR, budget: &mut FuelBudget) -> Result<VendorEx
     }
     write_tag_table(&mut out, &ir.global_tags, &mut ids, budget)?;
     out.end("Document").map_err(xml_err)?;
-    finish(VendorFormat::SimaticMl, ir, out, &names, budget)
+    finish(VendorFormat::SimaticMl, ir, out, &names, &[], budget)
 }
 
 /// Sequential id allocator that skips ids already taken by bagged objects.

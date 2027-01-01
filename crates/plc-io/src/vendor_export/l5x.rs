@@ -127,7 +127,7 @@ pub fn export_l5x(ir: &ProjIR, budget: &mut FuelBudget) -> Result<VendorExport, 
     }
     out.end("Controller").map_err(xml_err)?;
     out.end("RSLogix5000Content").map_err(xml_err)?;
-    finish(VendorFormat::L5x, ir, out, &names, budget)
+    finish(VendorFormat::L5x, ir, out, &names, &[], budget)
 }
 
 fn pairs(list: &[(String, String)]) -> Vec<(&str, &str)> {
