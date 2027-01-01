@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -13,6 +16,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # 纯 Python、秒级的机械门禁放在 cargo 之前，先失败先反馈。
+      - name: Architecture gates self-test
+        run: python3 scripts/ci/verify_architecture_gates.py --self-test
+      - name: Architecture gates (strict ratchet)
+        run: python3 scripts/ci/verify_architecture_gates.py --strict-ratchet
+      - name: Corpus manifest & license guard
+        run: python3 corpus/fetch_corpus.py --verify-manifest
+      - name: Corpus tooling unit tests (offline)
+        run: python3 -m unittest discover -s corpus/tests -v
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

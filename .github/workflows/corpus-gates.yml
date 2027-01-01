@@ -1,0 +1,156 @@
+# M13b：真实脏语料 + 真 IronPLC 编译器的五级门禁（docs/ARCHITECTURE_SPEC_V1.md §8.2 / §8.3）。
+#
+# 红线：外部语料只下载到 $RUNNER_TEMP（仓库工作区之外），绝不提交、绝不 include_bytes!、
+# 绝不随 release 分发；报告 artifact 只含门禁结论与截断的诊断片段。
+name: Corpus gates
+
+on:
+  workflow_dispatch:
+    inputs:
+      strict:
+        description: "L2/L3/L4 的 fail 也让 job 失败（默认只有 L1 硬门禁）"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "23 3 * * 1" # 每周一 03:23 UTC
+  push:
+    branches: [main]
+    paths:
+      - "corpus/**"
+      - ".github/workflows/corpus-gates.yml"
+  pull_request:
+    paths:
+      - "corpus/**"
+      - ".github/workflows/corpus-gates.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: corpus-gates-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  IRONPLC_VERSION: "0.267.0"
+  IRONPLC_ASSET: ironplcc-x86_64-linux-musl.tar.gz
+  # 钉死的 SHA-256（2027-01-01 实测下载核对，与 release 的 .sha256 资产一致）。
+  # 两道校验：.sha256 资产必须等于此常量，tarball 实际哈希也必须等于此常量。
+  IRONPLC_SHA256: bea3c5e4675bfe2eb9ee13764dcdfc92711a674dfe231249504aad6076f5d48b
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release CLI
+        run: cargo build --release --bin maiyulao-plc
+
+      - name: Install IronPLC (pinned, sha256-verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="https://github.com/ironplc/ironplc/releases/download/v${IRONPLC_VERSION}"
+          dl="$RUNNER_TEMP/ironplc-dl"
+          dest="$RUNNER_TEMP/ironplc"
+          mkdir -p "$dl" "$dest"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$dl/$IRONPLC_ASSET" "$base/$IRONPLC_ASSET"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$dl/$IRONPLC_ASSET.sha256" "$base/$IRONPLC_ASSET.sha256"
+          published="$(awk '{print $1}' "$dl/$IRONPLC_ASSET.sha256")"
+          if [ "$published" != "$IRONPLC_SHA256" ]; then
+            echo "::error::release .sha256 ($published) != pinned IRONPLC_SHA256 ($IRONPLC_SHA256)"; exit 1
+          fi
+          echo "$IRONPLC_SHA256  $dl/$IRONPLC_ASSET" | sha256sum -c -
+          # 解包前先列清单：拒绝绝对路径与 .. 穿越。
+          if tar tzf "$dl/$IRONPLC_ASSET" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+            echo "::error::unsafe member path in $IRONPLC_ASSET"; exit 1
+          fi
+          tar tzvf "$dl/$IRONPLC_ASSET"
+          tar xzf "$dl/$IRONPLC_ASSET" -C "$dest" --no-same-owner
+          test -x "$dest/ironplcc" || { echo "::error::ironplcc missing from $IRONPLC_ASSET"; exit 1; }
+          echo "IRONPLCC_BIN=$dest/ironplcc" >> "$GITHUB_ENV"
+          "$dest/ironplcc" version
+          {
+            echo "### IronPLC v${IRONPLC_VERSION}"
+            echo "- \`$IRONPLC_ASSET\` sha256 \`$IRONPLC_SHA256\` (verified against release .sha256)"
+            echo "- ironplcc: \`$("$dest/ironplcc" version)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 如实探测 ironplcvm 是否随包附带（v0.267.0 实测附带；缺失时 L4 只编译不执行，报告会写明）。
+          if [ -x "$dest/ironplcvm" ]; then
+            echo "IRONPLCVM_BIN=$dest/ironplcvm" >> "$GITHUB_ENV"
+            "$dest/ironplcvm" version
+            echo "- ironplcvm: bundled, \`$("$dest/ironplcvm" version)\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::ironplcvm is NOT bundled in $IRONPLC_ASSET; L4 will report compiled_vm_unavailable"
+            echo "- ironplcvm: **not bundled** (L4 compile-only)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Corpus manifest & license guard
+        run: python3 corpus/fetch_corpus.py --verify-manifest
+
+      - name: Restore corpus cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/corpus-data
+          key: corpus-data-${{ hashFiles('corpus/MANIFEST.json') }}
+
+      - name: Fetch corpus (verified licenses + pinned hashes only, outside the repo)
+        # 不加 --allow-unverified-license / --allow-unpinned：PLCWorld（NOASSERTION、未锁哈希）不拉。
+        run: |
+          python3 corpus/fetch_corpus.py --download --data-dir "$RUNNER_TEMP/corpus-data" --timeout 120
+
+      - name: Guard — nothing from the corpus landed in the work tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain --untracked-files=all -- corpus)" ]; then
+            git status --porcelain --untracked-files=all -- corpus
+            echo "::error::corpus/ work tree is dirty after fetch"; exit 1
+          fi
+
+      - name: Run five-level gates
+        shell: bash
+        env:
+          STRICT: ${{ inputs.strict && '--strict' || '' }}
+        run: |
+          set -uo pipefail
+          report="$RUNNER_TEMP/corpus-gates-report.json"
+          # --ironplc-profile codesys：OSCAT / OpenPLC 都是 CODESYS 系方言，严格 Ed.2 会把方言差异误报成编译失败。
+          python3 corpus/run_gates.py \
+            --cli target/release/maiyulao-plc \
+            --corpus-dir "$RUNNER_TEMP/corpus-data" \
+            --ironplc-profile codesys \
+            --timeout 120 \
+            --out "$report" $STRICT
+          code=$?
+          python3 - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          print("### Corpus gates (§8.2)")
+          print(f"- files: {r['inputs']['files_selected']}, exit_code: {r['exit_code']}, hard gates: {', '.join(r['config']['hard_gates'])}")
+          print("\n| gate | statuses |\n|---|---|")
+          for g in ("L1", "L2", "L3", "L4", "L5"):
+              s = ", ".join(f"{k}={v}" for k, v in r["summary"][g].items()) or "—"
+              print(f"| {g} | {s} |")
+          if r["failures"]:
+              print("\n**failures**")
+              for f in r["failures"][:50]:
+                  print(f"- {f['gate']} `{f['file']}`: {f['outcome']}")
+          PY
+          exit $code
+
+      - name: Upload gate report (baseline)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-gates-report
+          path: ${{ runner.temp }}/corpus-gates-report.json
+          if-no-files-found: warn
+          retention-days: 30
