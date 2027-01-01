@@ -9,3 +9,5 @@
 *.pem
 *.key
 .codegraph/
+__pycache__/
+*.pyc
