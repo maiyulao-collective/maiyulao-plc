@@ -162,8 +162,13 @@ mod tests {
 
     fn run_batch(list: &str, workspace: Option<&Path>) -> (BatchSummary, Vec<Value>) {
         let mut out = Vec::new();
-        let summary =
-            run_lines(Cursor::new(list), &mut out, workspace, &LoadConfig::default()).unwrap();
+        let summary = run_lines(
+            Cursor::new(list),
+            &mut out,
+            workspace,
+            &LoadConfig::default(),
+        )
+        .unwrap();
         let text = String::from_utf8(out).unwrap();
         let records = text
             .lines()

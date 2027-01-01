@@ -187,9 +187,17 @@ fn batch_l5_is_order_independent_and_matches_single_eval() {
             assert_eq!(rec["seq"], seq);
             assert_eq!(rec["exit_code"], 0, "{rec}");
             let projects = rec["report"]["projects"].as_array().expect("projects");
-            assert_eq!(projects.len(), 1, "state leaked into {}: {rec}", code.display());
+            assert_eq!(
+                projects.len(),
+                1,
+                "state leaked into {}: {rec}",
+                code.display()
+            );
             assert_eq!(projects[0]["id"], 1, "handle counter leaked");
-            assert_eq!(&projects[0]["semantic_fingerprint"], expected, "L5 mismatch");
+            assert_eq!(
+                &projects[0]["semantic_fingerprint"], expected,
+                "L5 mismatch"
+            );
             let report = rec["report"].clone();
             match &seen[i] {
                 Some(prev) => assert_eq!(prev, &report, "order-dependent result"),
