@@ -86,3 +86,47 @@ fn plcopen_export_keeps_multiple_rungs_separate() {
     assert_eq!(rungs[0].to_canonical_text(), "XIC(A) OTE(X)");
     assert_eq!(rungs[1].to_canonical_text(), "XIO(B) OTL(Y)");
 }
+
+#[test]
+fn plcopen_export_roundtrips_ld_blocks_on_repo_fixtures() {
+    use plc_io::load_project;
+    use std::path::Path;
+    for rel in [
+        "../../tests/fixtures/plcopen_ld_fbd_sfc.xml",
+        "../../tests/fixtures/sample_simatic.xml",
+        "../../tests/fixtures/simatic_lad_v5.xml",
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let before = load_project(&path).expect("load before");
+        let (xml, warnings) =
+            plc_io::export_plcopen_xml_with_warnings(&before).expect("export plcopen");
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.code == "PLCOPEN_EXPORT_LD_BLOCK_DROPPED"),
+            "{rel}: {warnings:?}"
+        );
+        let after = import_plcopen_xml(&xml, "fb").expect("re-import");
+        for (pb, pa) in before.pous.iter().zip(after.pous.iter()) {
+            if let (PouBody::Ladder(rb), PouBody::Ladder(ra)) = (&pb.body, &pa.body) {
+                let flatten_rail_branches = |rungs: &[Rung]| -> Vec<String> {
+                    rungs
+                        .iter()
+                        .flat_map(|r| match &r.root {
+                            LdNode::Parallel { branches } => {
+                                branches.iter().map(LdNode::to_canonical_text).collect()
+                            }
+                            other => vec![other.to_canonical_text()],
+                        })
+                        .collect()
+                };
+                assert_eq!(
+                    flatten_rail_branches(rb),
+                    flatten_rail_branches(ra),
+                    "{rel} pou={}:\n{xml}",
+                    pb.name
+                );
+            }
+        }
+    }
+}

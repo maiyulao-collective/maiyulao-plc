@@ -1,39 +1,31 @@
 //! Wired PLCopen TC6 v2.01 `<LD>` exporter.
 //!
-//! Emits a `<leftPowerRail>`, every contact/coil linked via
+//! Emits a `<leftPowerRail>`, every contact/coil/block linked via
 //! `<connectionPointIn><connection refLocalId=".."/></connectionPointIn>` and
-//! `<connectionPointOut/>`, and a collecting `<rightPowerRail>`. This matches
-//! the exact two-terminal multigraph that [`crate::plcopen_graph`] lowers back
-//! into `LdNode::Series` / `LdNode::Parallel` without flattening parallel OR
-//! branches into series AND.
+//! `<connectionPointOut/>` (plus `<inVariable>` / `<outVariable>` pin bindings
+//! for LD blocks), and a collecting `<rightPowerRail>`. This matches the exact
+//! two-terminal multigraph that [`crate::plcopen_graph`] lowers back into
+//! `LdNode::Series` / `LdNode::Parallel` without flattening parallel OR
+//! branches into series AND or dropping LD blocks.
 
 use crate::plcopen_export::Source;
 use crate::xml_out::XmlOut;
 use crate::IoError;
-use plc_ir::{CoilKind, ContactKind, ConversionWarning, LdNode, Rung};
+use plc_ir::{CoilKind, ContactKind, LdNode, Rung};
 
-/// Return `true` when `node` contains at least one contact or coil element.
+/// Return `true` when `node` contains at least one contact, coil, or block.
 fn has_wired_elem(node: &LdNode) -> bool {
     match node {
-        LdNode::Contact { .. } | LdNode::Coil { .. } => true,
+        LdNode::Contact { .. } | LdNode::Coil { .. } | LdNode::Block { .. } => true,
         LdNode::Series { items } => items.iter().any(has_wired_elem),
         LdNode::Parallel { branches } => branches.iter().any(has_wired_elem),
-        LdNode::Block { .. } | LdNode::Empty => false,
+        LdNode::Empty => false,
     }
 }
 
 /// Emit all rungs of an `<LD>` body wired between one left and one right power rail.
-pub(crate) fn write_ld_rungs(
-    out: &mut XmlOut,
-    rungs: &[Rung],
-    path: &str,
-    warnings: &mut Vec<ConversionWarning>,
-) -> Result<(), IoError> {
+pub(crate) fn write_ld_rungs(out: &mut XmlOut, rungs: &[Rung]) -> Result<(), IoError> {
     if !rungs.iter().any(|r| has_wired_elem(&r.root)) {
-        // Still collect warnings for any dropped LD blocks.
-        for rung in rungs {
-            collect_block_warnings(&rung.root, path, warnings);
-        }
         return out.empty("LD", &[]);
     }
 
@@ -51,7 +43,7 @@ pub(crate) fn write_ld_rungs(
     }];
     let mut right_sources: Vec<Source> = Vec::new();
     for rung in rungs {
-        let exits = emit_ld_node(out, &rung.root, &left_src, &mut next_id, path, warnings)?;
+        let exits = emit_ld_node(out, &rung.root, &left_src, &mut next_id)?;
         for src in exits {
             if src.local_id != left_id && !right_sources.contains(&src) {
                 right_sources.push(src);
@@ -64,27 +56,6 @@ pub(crate) fn write_ld_rungs(
     out.point_in(&right_sources)?;
     out.end("rightPowerRail")?;
     out.end("LD")
-}
-
-fn collect_block_warnings(node: &LdNode, path: &str, warnings: &mut Vec<ConversionWarning>) {
-    match node {
-        LdNode::Series { items } => {
-            for item in items {
-                collect_block_warnings(item, path, warnings);
-            }
-        }
-        LdNode::Parallel { branches } => {
-            for br in branches {
-                collect_block_warnings(br, path, warnings);
-            }
-        }
-        LdNode::Block { id, name, .. } => warnings.push(ConversionWarning::warn(
-            "PLCOPEN_EXPORT_LD_BLOCK_DROPPED",
-            path,
-            format!("LD block '{name}' (id={id}) is not written by the LD exporter"),
-        )),
-        LdNode::Contact { .. } | LdNode::Coil { .. } | LdNode::Empty => {}
-    }
 }
 
 fn push_unique(dst: &mut Vec<Source>, items: Vec<Source>) {
@@ -100,14 +71,12 @@ fn emit_ld_node(
     node: &LdNode,
     sources: &[Source],
     next_id: &mut usize,
-    path: &str,
-    warnings: &mut Vec<ConversionWarning>,
 ) -> Result<Vec<Source>, IoError> {
     match node {
         LdNode::Series { items } => {
             let mut cur = sources.to_vec();
             for item in items {
-                cur = emit_ld_node(out, item, &cur, next_id, path, warnings)?;
+                cur = emit_ld_node(out, item, &cur, next_id)?;
             }
             Ok(cur)
         }
@@ -117,7 +86,7 @@ fn emit_ld_node(
             }
             let mut exits = Vec::new();
             for br in branches {
-                let br_exits = emit_ld_node(out, br, sources, next_id, path, warnings)?;
+                let br_exits = emit_ld_node(out, br, sources, next_id)?;
                 push_unique(&mut exits, br_exits);
             }
             if exits.is_empty() {
@@ -174,13 +143,75 @@ fn emit_ld_node(
                 formal: None,
             }])
         }
-        LdNode::Block { id, name, .. } => {
-            warnings.push(ConversionWarning::warn(
-                "PLCOPEN_EXPORT_LD_BLOCK_DROPPED",
-                path,
-                format!("LD block '{name}' (id={id}) is not written by the LD exporter"),
-            ));
-            Ok(sources.to_vec())
+        LdNode::Block {
+            name,
+            instance,
+            inputs,
+            outputs,
+            ..
+        } => {
+            // Emit `<inVariable>` elements before `<block>` so pin links resolve
+            // cleanly in document order when re-imported by `plcopen_graph`.
+            let mut in_ids: Vec<(String, usize)> = Vec::with_capacity(inputs.len());
+            for pin in inputs {
+                let vid = *next_id;
+                *next_id += 1;
+                let vid_s = vid.to_string();
+                out.start("inVariable", &[("localId", vid_s.as_str())])?;
+                out.empty("connectionPointOut", &[])?;
+                out.leaf("expression", &[], &pin.operand)?;
+                out.end("inVariable")?;
+                in_ids.push((pin.pin.clone(), vid));
+            }
+
+            let bid = *next_id;
+            *next_id += 1;
+            let bid_s = bid.to_string();
+            let mut attrs = vec![("localId", bid_s.as_str()), ("typeName", name.as_str())];
+            if let Some(inst) = instance.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                attrs.push(("instanceName", inst));
+            }
+            out.start("block", &attrs)?;
+            // Power-flow entry stays on the direct `<connectionPointIn>` child so
+            // `plcopen_graph` wires it onto the block's left net rather than as a pin.
+            out.point_in(sources)?;
+            out.start("inputVariables", &[])?;
+            for (pin_name, vid) in &in_ids {
+                out.start("variable", &[("formalParameter", pin_name.as_str())])?;
+                out.point_in(&[Source {
+                    local_id: *vid,
+                    formal: None,
+                }])?;
+                out.end("variable")?;
+            }
+            out.end("inputVariables")?;
+            out.empty("inOutVariables", &[])?;
+            out.start("outputVariables", &[])?;
+            for pin in outputs {
+                out.start("variable", &[("formalParameter", pin.pin.as_str())])?;
+                out.empty("connectionPointOut", &[])?;
+                out.end("variable")?;
+            }
+            out.end("outputVariables")?;
+            out.empty("connectionPointOut", &[])?;
+            out.end("block")?;
+
+            for pin in outputs {
+                let oid = *next_id;
+                *next_id += 1;
+                let oid_s = oid.to_string();
+                out.start("outVariable", &[("localId", oid_s.as_str())])?;
+                out.point_in(&[Source {
+                    local_id: bid,
+                    formal: Some(pin.pin.clone()),
+                }])?;
+                out.leaf("expression", &[], &pin.operand)?;
+                out.end("outVariable")?;
+            }
+            Ok(vec![Source {
+                local_id: bid,
+                formal: None,
+            }])
         }
         LdNode::Empty => Ok(sources.to_vec()),
     }
