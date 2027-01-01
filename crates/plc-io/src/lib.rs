@@ -17,12 +17,29 @@
 //!
 //! Lossy mappings record explicit [`ConversionWarning`] entries instead of
 //! silently dropping constructs.
+//!
+//! Golden spec v1.2 (`L0 ProjIR`) entry points:
+//! - [`load::load_project`] (re-exported as [`load_project_ir`]): any source
+//!   (path or bytes) + [`LoadOpts`] → `ProjIR` with real `FieldValue` /
+//!   `UnknownAttrBag` / POU `revision`, an explicit `DialectProfile` and a
+//!   conserved three-bucket `LossyLedger`;
+//! - [`SemIrCache`]: `SnapshotId`-keyed, byte-budgeted LRU of frozen `Arc<SemIR>`.
+//!
+//! The legacy [`load_project`] (`&Path -> Project`) is kept unchanged for
+//! backward compatibility until the CLI / MCP layer migrates (M12).
 
+pub mod cache;
+pub mod load;
 mod plcopen_export;
 mod plcopen_graph;
 pub mod simaticml;
 mod twincat_decl;
 
+pub use cache::{CacheStats, SemIrCache};
+pub use load::{
+    load_project as load_project_ir, load_project_with_budget as load_project_ir_with_budget,
+    LoadOpts, LoadSource,
+};
 pub use plcopen_export::{export_plcopen_xml_with_warnings, TC6_NAMESPACE};
 pub use simaticml::import_simaticml_xml;
 
@@ -98,6 +115,9 @@ pub fn detect_format(path: Option<&Path>, content: &str) -> SourceFormat {
 }
 
 /// Load and convert a PLC project file from disk into neutral [`Project`].
+///
+/// Legacy entry (kept for backward compatibility). New code should use
+/// [`load_project_ir`], which returns the `L0 ProjIR` with its ledger and dialect.
 pub fn load_project(path: &Path) -> Result<Project, IoError> {
     let content = fs::read_to_string(path)?;
     let fmt = detect_format(Some(path), &content);
