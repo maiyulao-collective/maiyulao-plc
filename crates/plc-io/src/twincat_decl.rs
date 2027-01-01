@@ -393,6 +393,42 @@ pub(crate) fn parse_pou_header(decl: &str) -> Option<(PouKind, Option<String>)> 
     Some((kind, return_type))
 }
 
+/// Read the POU kind and declared name from the first code keyword of a whole
+/// Structured Text compilation unit, after leading comments and pragmas.
+///
+/// Used by the ST importer when `iec61131::Parser` rejects the unit, so the
+/// POU keeps the kind the source actually declares instead of a default.
+/// Only an exact `PROGRAM` / `FUNCTION_BLOCK` / `FUNCTION` first keyword
+/// counts; anything else (`TYPE`, `VAR_GLOBAL`, `CONFIGURATION`, bare
+/// statements, empty input) yields `None`. The name is `None` when the word
+/// after the keyword (and any access modifiers) is not an identifier.
+pub(crate) fn parse_st_pou_head(src: &str) -> Option<(PouKind, Option<String>)> {
+    let stripped = Stripped::new(src);
+    let line = stripped
+        .code
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let mut words = line.split_whitespace();
+    let kind = match words.next()?.to_ascii_uppercase().as_str() {
+        "PROGRAM" => PouKind::Program,
+        "FUNCTION_BLOCK" => PouKind::FunctionBlock,
+        "FUNCTION" => PouKind::Function,
+        _ => return None,
+    };
+    let name = words
+        .find(|w| {
+            !matches!(
+                w.to_ascii_uppercase().as_str(),
+                "PUBLIC" | "PRIVATE" | "PROTECTED" | "INTERNAL" | "ABSTRACT" | "FINAL"
+            )
+        })
+        .map(|w| w.split([':', ';', '(']).next().unwrap_or_default())
+        .filter(|w| is_identifier(w))
+        .map(str::to_string);
+    Some((kind, name))
+}
+
 /// Extract `TYPE ... END_TYPE` definitions (struct, union, enum, alias).
 pub(crate) fn parse_dut_declaration(
     decl: &str,

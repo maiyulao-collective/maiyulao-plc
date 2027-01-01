@@ -789,7 +789,29 @@ fn lower_l5x_elements(
 pub fn import_structured_text(src: &str, fallback_name: &str) -> Result<Project, IoError> {
     let mut project = Project::new(fallback_name, SourceFormat::StructuredText);
     let mut parser = iec61131::Parser::new(src);
-    match parser.parse() {
+    // `iec61131` 0.7.0 lexes any character it does not know (`{` of a
+    // pragma, `@`, `$`, ...) as `Eof`, so `parse()` can return `Ok` after
+    // silently dropping the rest of the unit (a leading `{attribute ...}`
+    // yields zero declarations). Treat unparsed trailing code as a failure
+    // so it takes the same fallback path as a parser error.
+    let parsed = parser
+        .parse()
+        .map_err(|err| err.to_string())
+        .and_then(|ast| {
+            let consumed = if ast.declarations.is_empty() {
+                0
+            } else {
+                ast.span.end
+            };
+            match st_unparsed_code_at(src, consumed) {
+                Some(at) => Err(format!(
+                    "parser stopped at byte {at} on a token it does not support \
+                 (e.g. a `{{...}}` pragma); the rest of the unit was not parsed"
+                )),
+                None => Ok(ast),
+            }
+        });
+    match parsed {
         Ok(ast) => {
             if ast.declarations.is_empty() {
                 project.pous.push(Pou {
@@ -831,9 +853,26 @@ pub fn import_structured_text(src: &str, fallback_name: &str) -> Result<Project,
                 fallback_name,
                 format!("iec61131 parser diagnostic: {err}"),
             ));
+            // Keep the POU kind the source declares: a FUNCTION_BLOCK that the
+            // parser rejects (e.g. on `T#3S`) must not be reported as a PROGRAM.
+            let (kind, name) = match twincat_decl::parse_st_pou_head(src) {
+                Some((kind, name)) => {
+                    let name = name.unwrap_or_else(|| fallback_name.to_string());
+                    (kind, name)
+                }
+                None => {
+                    project.warnings.push(ConversionWarning::warn(
+                        "ST_POU_KIND_DEFAULTED",
+                        fallback_name,
+                        "no leading PROGRAM / FUNCTION_BLOCK / FUNCTION keyword found after \
+                         comments and pragmas; POU kind defaulted to Program",
+                    ));
+                    (PouKind::Program, fallback_name.to_string())
+                }
+            };
             project.pous.push(Pou {
-                name: fallback_name.to_string(),
-                kind: PouKind::Program,
+                name,
+                kind,
                 language: PouLanguage::St,
                 return_type: None,
                 variables: Vec::new(),
@@ -843,6 +882,49 @@ pub fn import_structured_text(src: &str, fallback_name: &str) -> Result<Project,
         }
     }
     Ok(project)
+}
+
+/// Byte offset of the first Structured Text code at or after `from`, skipping
+/// whitespace, `//`, `(* *)` and `/* */` comments and `{...}` pragmas.
+///
+/// `None` means everything from `from` on is trivia, i.e. the parser really
+/// consumed the whole unit. An unterminated comment or pragma counts as
+/// trivia up to the end of input, matching how the lexer skips comments.
+fn st_unparsed_code_at(src: &str, from: usize) -> Option<usize> {
+    /// Length of the comment / pragma starting at `rest[0]`, if any.
+    fn trivia_len(rest: &str) -> Option<usize> {
+        let skip_to = |open: usize, close: &str| {
+            rest[open..]
+                .find(close)
+                .map_or(rest.len(), |off| open + off + close.len())
+        };
+        if rest.starts_with("//") {
+            Some(rest.find('\n').unwrap_or(rest.len()))
+        } else if rest.starts_with("(*") {
+            Some(skip_to(2, "*)"))
+        } else if rest.starts_with("/*") {
+            Some(skip_to(2, "*/"))
+        } else if rest.starts_with('{') {
+            Some(skip_to(1, "}"))
+        } else {
+            None
+        }
+    }
+
+    let mut i = from.min(src.len());
+    while !src.is_char_boundary(i) {
+        i += 1;
+    }
+    while let Some(c) = src[i..].chars().next() {
+        if c.is_whitespace() {
+            i += c.len_utf8();
+        } else if let Some(len) = trivia_len(&src[i..]) {
+            i += len;
+        } else {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// Import Beckhoff TwinCAT XML (`.TcPOU` / `.TcGVL` / `.TcDUT`) using `roxmltree`.
