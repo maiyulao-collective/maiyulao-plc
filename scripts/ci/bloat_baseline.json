@@ -19,7 +19,6 @@
     "crates/plc-sim/src/lib.rs": 1782
   },
   "g12_frozen_inline_test_lines": {
-    "crates/plc-cli/src/main.rs": 602,
     "crates/plc-io/src/lib.rs": 624,
     "crates/plc-io/src/load.rs": 516,
     "crates/plc-io/src/simaticml.rs": 544,
@@ -30,15 +29,21 @@
   },
   "jscpd": {
     "version": "5.5.0",
-    "measured": {"clones": 4, "duplicated_lines": 88, "percentage": 0.26},
+    "measured": {
+      "clones": 4,
+      "duplicated_lines": 88,
+      "percentage": 0.26
+    },
     "max_clones": 4,
-    "max_percentage": 0.30
+    "max_percentage": 0.3
   },
   "machete": {
     "version": "0.10.1",
     "_doc": "Known unused dependencies, shrink-only. plc-lint declares thiserror but never uses it (grep: 0 references at 0d4383e); removing it touches crates/plc-lint/Cargo.toml, which is outside the G9-G12 PR scope.",
     "known_unused": {
-      "plc-lint": ["thiserror"]
+      "plc-lint": [
+        "thiserror"
+      ]
     }
   }
 }
