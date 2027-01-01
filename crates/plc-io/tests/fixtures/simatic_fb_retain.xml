@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hand-written TIA Portal Openness (V19) SCL FB with Static members carrying
+     Remanence (Retain / NonRetain / SetInIDB) for the M14a exporter tests. -->
+<Document>
+  <Engineering version="V19" />
+  <SW.Blocks.FB ID="0">
+    <AttributeList>
+      <Interface><Sections xmlns="http://www.siemens.com/automation/Openness/SW/Interface/v5">
+  <Section Name="Input">
+    <Member Name="Enable" Datatype="Bool" Accessibility="Public" />
+  </Section>
+  <Section Name="Static">
+    <Member Name="TotalRuns" Datatype="DInt" Remanence="Retain" Accessibility="Public">
+      <StartValue>0</StartValue>
+    </Member>
+    <Member Name="LastFault" Datatype="Int" Remanence="NonRetain" Accessibility="Public" />
+    <Member Name="Scratch" Datatype="Int" Remanence="SetInIDB" Accessibility="Public" />
+  </Section>
+  <Section Name="Temp" />
+</Sections></Interface>
+      <MemoryLayout>Optimized</MemoryLayout>
+      <Name>Counter_FB</Name>
+      <Number>7</Number>
+      <ProgrammingLanguage>SCL</ProgrammingLanguage>
+    </AttributeList>
+    <ObjectList>
+      <SW.Blocks.CompileUnit ID="1" CompositionName="CompileUnits">
+        <AttributeList>
+          <NetworkSource><StructuredText xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/StructuredText/v3">
+  <Token Text="IF" UId="21" />
+  <Blank UId="22" />
+  <Access Scope="LocalVariable" UId="23"><Symbol UId="24"><Component Name="Enable" UId="25" /></Symbol></Access>
+  <Blank UId="26" />
+  <Token Text="THEN" UId="27" />
+  <NewLine UId="28" />
+  <Blank Num="4" UId="29" />
+  <Access Scope="LocalVariable" UId="30"><Symbol UId="31"><Component Name="TotalRuns" UId="32" /></Symbol></Access>
+  <Blank UId="33" />
+  <Token Text=":=" UId="34" />
+  <Blank UId="35" />
+  <Access Scope="LocalVariable" UId="36"><Symbol UId="37"><Component Name="TotalRuns" UId="38" /></Symbol></Access>
+  <Blank UId="39" />
+  <Token Text="+" UId="40" />
+  <Blank UId="41" />
+  <Access Scope="LiteralConstant" UId="42"><Constant UId="43"><ConstantValue UId="44">1</ConstantValue></Constant></Access>
+  <Token Text=";" UId="45" />
+  <NewLine UId="46" />
+  <Token Text="END_IF" UId="47" />
+  <Token Text=";" UId="48" />
+</StructuredText></NetworkSource>
+          <ProgrammingLanguage>SCL</ProgrammingLanguage>
+        </AttributeList>
+      </SW.Blocks.CompileUnit>
+    </ObjectList>
+  </SW.Blocks.FB>
+</Document>

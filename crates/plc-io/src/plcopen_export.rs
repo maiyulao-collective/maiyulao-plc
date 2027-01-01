@@ -24,16 +24,13 @@
 use crate::plcopen_graph::{
     negated_input_id, negated_output_id, negated_variable_id, FBD_NOT_TYPE,
 };
+use crate::xml_out::{Attrs, XmlOut};
 use crate::IoError;
 use plc_ir::{
     CoilKind, ContactKind, ConversionWarning, FbdGraph, FbdNodeKind, LdNode, Pou, PouBody, PouKind,
     Project, SfcChart, Tag, VarScope,
 };
-use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
-use quick_xml::Writer;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
 
 /// Namespace of PLCopen TC6 XML v2.01.
 pub const TC6_NAMESPACE: &str = "http://www.plcopen.org/xml/tc6_0201";
@@ -69,82 +66,10 @@ const ACTION_QUALIFIERS: &[&str] = &["N", "R", "S", "L", "D", "P", "SD", "DS", "
 /// Qualifiers that need a `duration` the IR does not carry.
 const TIMED_QUALIFIERS: &[&str] = &["L", "D", "SD", "DS", "SL"];
 
-/// Small event writer that maps `quick-xml` errors and scrubs characters
-/// XML 1.0 cannot carry.
-struct Out {
-    w: Writer<Cursor<Vec<u8>>>,
-    scrubbed: usize,
-}
+/// PLCopen-specific helpers on the shared [`XmlOut`] writer.
+type Out = XmlOut;
 
-type Attrs<'a> = &'a [(&'a str, &'a str)];
-
-impl Out {
-    fn new() -> Self {
-        Self {
-            w: Writer::new_with_indent(Cursor::new(Vec::new()), ' ', 2),
-            scrubbed: 0,
-        }
-    }
-
-    fn clean<'s>(&mut self, s: &'s str) -> Cow<'s, str> {
-        if s.chars().all(is_xml_char) {
-            return Cow::Borrowed(s);
-        }
-        Cow::Owned(
-            s.chars()
-                .map(|c| {
-                    if is_xml_char(c) {
-                        c
-                    } else {
-                        self.scrubbed += 1;
-                        '\u{fffd}'
-                    }
-                })
-                .collect(),
-        )
-    }
-
-    fn element(&mut self, name: &str, attrs: Attrs<'_>) -> BytesStart<'static> {
-        let mut el = BytesStart::new(name.to_string());
-        for (k, v) in attrs {
-            let v = self.clean(v).into_owned();
-            el.push_attribute((*k, v.as_str()));
-        }
-        el
-    }
-
-    fn event(&mut self, event: Event<'_>) -> Result<(), IoError> {
-        self.w
-            .write_event(event)
-            .map_err(|e| IoError::Xml(e.to_string()))
-    }
-
-    fn start(&mut self, name: &str, attrs: Attrs<'_>) -> Result<(), IoError> {
-        let el = self.element(name, attrs);
-        self.event(Event::Start(el))
-    }
-
-    fn empty(&mut self, name: &str, attrs: Attrs<'_>) -> Result<(), IoError> {
-        let el = self.element(name, attrs);
-        self.event(Event::Empty(el))
-    }
-
-    fn end(&mut self, name: &str) -> Result<(), IoError> {
-        self.event(Event::End(BytesEnd::new(name.to_string())))
-    }
-
-    fn text(&mut self, text: &str) -> Result<(), IoError> {
-        let text = self.clean(text).into_owned();
-        self.event(Event::Text(BytesText::new(&text)))
-    }
-
-    /// `<name attrs>text</name>`.
-    fn leaf(&mut self, name: &str, attrs: Attrs<'_>, text: &str) -> Result<(), IoError> {
-        self.start(name, attrs)?;
-        self.text(text)?;
-        self.end(name)
-    }
-
+impl XmlOut {
     /// `<wrapper><xhtml:p>text</xhtml:p></wrapper>`.
     fn xhtml(&mut self, wrapper: &str, attrs: Attrs<'_>, text: &str) -> Result<(), IoError> {
         self.start(wrapper, attrs)?;
@@ -175,20 +100,6 @@ impl Out {
         }
         self.end("connectionPointIn")
     }
-
-    fn finish(self) -> Result<(String, usize), IoError> {
-        let scrubbed = self.scrubbed;
-        String::from_utf8(self.w.into_inner().into_inner())
-            .map(|s| (s, scrubbed))
-            .map_err(|e| IoError::Xml(e.to_string()))
-    }
-}
-
-fn is_xml_char(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\r')
-        || ('\u{20}'..='\u{d7ff}').contains(&c)
-        || ('\u{e000}'..='\u{fffd}').contains(&c)
-        || c >= '\u{10000}'
 }
 
 /// One `<connection refLocalId=".." formalParameter=".."/>`.
@@ -204,7 +115,7 @@ pub fn export_plcopen_xml_with_warnings(
 ) -> Result<(String, Vec<ConversionWarning>), IoError> {
     let mut warnings = Vec::new();
     let mut out = Out::new();
-    out.event(Event::Decl(BytesDecl::new("1.0", Some("utf-8"), None)))?;
+    out.decl("utf-8", None)?;
     out.start(
         "project",
         &[

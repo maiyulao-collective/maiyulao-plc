@@ -15,6 +15,10 @@
 //! connection graphs are reduced into series/parallel rung trees with a
 //! union-find over electrical nets.
 //!
+//! Vendor exporters (see the [`vendor_export`] module) write Siemens SimaticML
+//! and Rockwell L5X from the `L0 ProjIR` with a conserved three-bucket ledger;
+//! they are never claimed as validated by the vendor IDEs.
+//!
 //! Lossy mappings record explicit [`ConversionWarning`] entries instead of
 //! silently dropping constructs.
 //!
@@ -34,6 +38,8 @@ mod plcopen_export;
 mod plcopen_graph;
 pub mod simaticml;
 mod twincat_decl;
+pub mod vendor_export;
+mod xml_out;
 
 pub use cache::{CacheStats, SemIrCache};
 pub use load::{
@@ -42,6 +48,7 @@ pub use load::{
 };
 pub use plcopen_export::{export_plcopen_xml_with_warnings, TC6_NAMESPACE};
 pub use simaticml::import_simaticml_xml;
+pub use vendor_export::{export_l5x, export_simaticml, VendorExport, VendorFormat};
 
 use l5x::rll::{parse_rung, Operand, RungElement};
 use plc_ir::{
