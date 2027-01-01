@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "error_codes": [
+    {
+      "variant": "InvalidArgs",
+      "wire": "INVALID_ARGS",
+      "cli_exit_code": 2
+    },
+    {
+      "variant": "IoError",
+      "wire": "IO_ERROR",
+      "cli_exit_code": 2
+    },
+    {
+      "variant": "ParseError",
+      "wire": "PARSE_ERROR",
+      "cli_exit_code": 2
+    },
+    {
+      "variant": "UnsupportedConstruct",
+      "wire": "UNSUPPORTED_CONSTRUCT",
+      "cli_exit_code": 2
+    },
+    {
+      "variant": "DialectSemanticsDivergence",
+      "wire": "DIALECT_SEMANTICS_DIVERGENCE",
+      "cli_exit_code": 2
+    },
+    {
+      "variant": "LossyRefused",
+      "wire": "LOSSY_REFUSED",
+      "cli_exit_code": 2
+    },
+    {
+      "variant": "BudgetExceeded",
+      "wire": "BUDGET_EXCEEDED",
+      "cli_exit_code": 2
+    },
+    {
+      "variant": "VerifyFailed",
+      "wire": "VERIFY_FAILED",
+      "cli_exit_code": 1
+    },
+    {
+      "variant": "SimAssertFailed",
+      "wire": "SIM_ASSERT_FAILED",
+      "cli_exit_code": 1
+    },
+    {
+      "variant": "SandboxViolation",
+      "wire": "SANDBOX_VIOLATION",
+      "cli_exit_code": 2
+    },
+    {
+      "variant": "ToolUnavailable",
+      "wire": "TOOL_UNAVAILABLE",
+      "cli_exit_code": 2
+    }
+  ],
+  "mcp_tools": [
+    "plc_inspect",
+    "plc_lint",
+    "plc_diff",
+    "plc_render",
+    "plc_convert",
+    "plc_sim_probe",
+    "plc_export_st",
+    "plc_sim_run",
+    "plc_decompile",
+    "plc_eval"
+  ]
+}
