@@ -27,22 +27,42 @@
 //! | `PLC016` | info | POU uses the Instruction List (`IL`) language deprecated by IEC 61131-3 Ed.3 |
 //! | `PLC017` | warning | Stateful `TON`/`TOF`/`TP`/`CTU`/`CTD`/`CTUD`/`RS`/`SR` instance invoked more than once in one POU (LD / FBD / ST) |
 //! | `PLC018` | info | Naming convention violation for the selected [`NamingProfile`] (opt-in) |
+//! | `PLC019` | error / warning / info | `SemIR` structural mark kept verbatim: dead rung, dangling FBD pin, duplicate output coil (when `PLC001` misses it), redundant parallel branch, invalid identifier, missing type ([`lint_semir`] only) |
+//! | `PLC020` | warning | Overlapping physical writes: two different targets share bits under the [`plc_ir::DialectProfile`] byte layout (S7 `%MW0` = `%MB0` high + `%MB1` low, `%M0.0` = bit 8, `%M1.0` = bit 0, slice `.%X0` = LSB) ([`lint_semir`] only) |
+//! | `PLC021` | warning | `RockwellLogix` asynchronous I/O: the same physical input read at several sites in one scan without a buffer ([`lint_semir`] only) |
 //!
 //! `PLC009` and `PLC017` may both fire for a timer/counter instance reused in LD:
 //! `PLC009` is the generic instance-reuse check, `PLC017` the type-aware state-tearing
 //! check that also covers FBD and ST.
 //!
+//! # `SemIR` entry points (golden spec v1.2)
+//!
+//! [`lint_semir`] and [`export_ld_smtlib_from_semir`] accept only a frozen
+//! [`plc_ir::SemIR`] plus an explicit `&mut FuelBudget`; their execution view is
+//! produced exclusively by [`plc_ir::lower_to_exec`] / [`plc_ir::lower_pou_to_exec`].
+//! The legacy `Project` entry points stay unchanged for backward compatibility.
+//!
 //! # Formal verification
 //!
 //! [`export_ld_smtlib_skeleton`] lowers a pure-Boolean Ladder POU into an SMT-LIB2
-//! single-scan transition relation for Z3 / ESBMC-PLC+ style checks.
+//! single-scan transition relation for Z3 / ESBMC-PLC+ style checks;
+//! [`export_ld_smtlib_from_semir`] does the same from the `ExecIR` op stream and
+//! states the dialect and every unsupported construct in the file header.
 
 mod naming;
+mod phys;
 mod safety;
+mod semir;
+#[cfg(test)]
+mod semir_tests;
 mod smt;
 
 pub use naming::{NamingProfile, ParseNamingProfileError};
-pub use smt::{export_ld_smtlib_skeleton, export_ld_smtlib_skeleton_with, SmtExportOptions};
+pub use semir::lint_semir;
+pub use smt::{
+    export_ld_smtlib_from_semir, export_ld_smtlib_from_semir_with, export_ld_smtlib_skeleton,
+    export_ld_smtlib_skeleton_with, SmtExportOptions,
+};
 
 use petgraph::algo::is_cyclic_directed;
 use petgraph::graph::DiGraph;
@@ -175,6 +195,28 @@ pub fn lint_project(project: &Project) -> LintReport {
 ///
 /// With [`NamingProfile::None`] the report is identical to [`lint_project`].
 pub fn lint_project_with_profile(project: &Project, profile: NamingProfile) -> LintReport {
+    lint_core(project, profile, CoreOpts::LEGACY)
+}
+
+/// Switches of the shared rule core (legacy `Project` entry vs. `SemIR` view).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoreOpts {
+    /// `PLC012` variable documentation. `SemIR` intentionally drops declaration
+    /// comments (non-semantic), so the `SemIR` view cannot evaluate it.
+    pub(crate) variable_docs: bool,
+}
+
+impl CoreOpts {
+    pub(crate) const LEGACY: Self = Self {
+        variable_docs: true,
+    };
+    pub(crate) const SEMIR_VIEW: Self = Self {
+        variable_docs: false,
+    };
+}
+
+/// Shared rule core (`PLC001`–`PLC018`) over a read-only [`Project`] view.
+pub(crate) fn lint_core(project: &Project, profile: NamingProfile, opts: CoreOpts) -> LintReport {
     let mut findings = Vec::new();
     let global_tags = project.global_tag_names();
     let mut global_used: BTreeSet<String> = BTreeSet::new();
@@ -283,7 +325,7 @@ pub fn lint_project_with_profile(project: &Project, profile: NamingProfile) -> L
 
         // PLC008-PLC012: extended rule pack (literal zero divisors, edge-instance reuse,
         // complexity, missing documentation).
-        check_extended_rules(project, pou, &mut findings);
+        check_extended_rules(project, pou, opts, &mut findings);
 
         // PLC013-PLC017: industrial-safety rule pack (shadowing, reserved/meaningless
         // identifiers, magic numbers, deprecated IL, stateful instance reuse).
@@ -346,7 +388,9 @@ pub fn lint_project_with_profile(project: &Project, profile: NamingProfile) -> L
     }
 
     // PLC012: Undocumented global tags
-    push_undocumented_vars(GLOBAL_SCOPE, &project.global_tags, &mut findings);
+    if opts.variable_docs {
+        push_undocumented_vars(GLOBAL_SCOPE, &project.global_tags, &mut findings);
+    }
 
     // PLC014: reserved / meaningless global tag and data type names
     safety::check_project_identifiers(project, &mut findings);
@@ -553,7 +597,12 @@ fn check_sfc_topology(pou_name: &str, chart: &plc_ir::SfcChart, findings: &mut V
 }
 
 /// Extended per-POU rules: `PLC008`, `PLC009`, `PLC011`, and `PLC012`.
-fn check_extended_rules(project: &Project, pou: &Pou, findings: &mut Vec<LintFinding>) {
+fn check_extended_rules(
+    project: &Project,
+    pou: &Pou,
+    opts: CoreOpts,
+    findings: &mut Vec<LintFinding>,
+) {
     match &pou.body {
         PouBody::StructuredText(src) => {
             let clean = strip_st_comments_and_strings(src);
@@ -609,7 +658,9 @@ fn check_extended_rules(project: &Project, pou: &Pou, findings: &mut Vec<LintFin
         }
         PouBody::Sfc(_) | PouBody::InstructionList(_) | PouBody::Empty => {}
     }
-    push_undocumented_vars(&pou.name, &pou.variables, findings);
+    if opts.variable_docs {
+        push_undocumented_vars(&pou.name, &pou.variables, findings);
+    }
 }
 
 /// `PLC012`: one aggregated finding per scope listing variables without a description.
