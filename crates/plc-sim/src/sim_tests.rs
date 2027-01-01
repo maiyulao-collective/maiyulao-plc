@@ -109,6 +109,15 @@ fn run_ok(project: &Project, scenario: &Scenario) -> ScenarioReport {
         "mismatches: {:?}\nvalue mismatches: {:?}\nwarnings: {:?}",
         report.mismatches, report.value_mismatches, report.warnings
     );
+    // Parity: the ExecIR engine (IecStrict) must accept every legacy scenario too.
+    let sem = crate::semir::tests::freeze_project(project, plc_ir::DialectProfile::IecStrict);
+    let semir = run_semir_scenario(&sem, scenario, &mut FuelBudget::default()).unwrap();
+    assert!(
+        semir.passed,
+        "ExecIR engine diverged\nmismatches: {:?}\nvalue mismatches: {:?}\nwarnings: {:?}",
+        semir.mismatches, semir.value_mismatches, semir.warnings
+    );
+    assert_eq!(semir.scan_count, report.scan_count);
     report
 }
 
@@ -930,15 +939,16 @@ fn ld_simulator_can_be_driven_directly() {
     };
     let mut sim = LdSimulator::new(rungs, BTreeMap::new(), BTreeMap::new());
     sim.set_input("Start", true);
-    sim.scan(0);
-    sim.scan(250);
+    let mut fuel = FuelBudget::default();
+    sim.scan(0, &mut fuel).unwrap();
+    sim.scan(250, &mut fuel).unwrap();
     assert_eq!(sim.state().get("Lamp"), Some(&true));
     assert_eq!(sim.values().get("T1.ET"), Some(&250));
     assert_eq!((sim.time_ms(), sim.scan_count()), (250, 2));
     assert_eq!(sim.runtime_warnings().count(), 0);
     // The stateless helpers keep their pass-through behaviour.
     let mut state = BTreeMap::from([("Start".to_string(), true)]);
-    eval_rung_bool(&rungs[0], &mut state);
+    eval_rung_bool(&rungs[0], &mut state, &mut fuel).unwrap();
     assert_eq!(state.get("Lamp"), Some(&true));
     assert!(!state.contains_key("T1.Q"));
 }
@@ -972,6 +982,7 @@ fn run_st_reports_unavailable_without_compiler_or_vm() {
         );
         assert!(!r.available);
         assert_eq!((r.compiled, r.ran), (None, None));
+        assert!(r.verified_by.is_empty() && !r.vendor_ide_tested);
         assert!(r.compile.is_none() && r.run.is_none());
         assert!(r.variables.is_empty());
         assert!(
@@ -1070,6 +1081,10 @@ exit 3"#,
         );
         assert!(r.available);
         assert_eq!((r.compiled, r.ran), (Some(true), Some(true)), "{r:?}");
+        assert_eq!(
+            r.verified_by,
+            vec!["ironplcc".to_string(), "ironplcvm".to_string()]
+        );
         let run = r.run.as_ref().unwrap();
         assert_eq!(run.exit_code, Some(0));
         assert_eq!(run.stdout.trim(), "ran 3 scans");
@@ -1087,6 +1102,7 @@ exit 3"#,
             fake_probe("ironplcc", "ironplcvm"),
         );
         assert_eq!((r.compiled, r.ran), (Some(false), None));
+        assert_eq!(r.verified_by, vec!["ironplcc".to_string()]);
         let compile = r.compile.unwrap();
         assert_eq!(compile.exit_code, Some(1));
         assert!(compile.stderr.contains("P0001"));

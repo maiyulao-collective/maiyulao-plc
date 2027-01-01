@@ -6,6 +6,7 @@
 //! feedback value into an input tag that the *next* scan sees. There is no
 //! randomness: the same scenario always yields the same trace.
 
+use plc_ir::{FuelBudget, PlcError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -87,17 +88,26 @@ pub(crate) struct Plant {
 }
 
 impl Plant {
-    pub fn new(rules: &[PlantRule]) -> Self {
+    pub(crate) fn new(rules: &[PlantRule]) -> Self {
         let rules: Vec<PlantRule> = rules.iter().filter(|r| r.is_valid()).cloned().collect();
         let states = vec![RuleState::default(); rules.len()];
         Self { rules, states }
     }
 
     /// Evaluate every rule against the post-scan image; return the writes.
-    pub fn step(&mut self, image: &BTreeMap<String, bool>, dt_ms: u64) -> BTreeMap<String, bool> {
+    ///
+    /// `read` resolves a `when` tag in the committed output image (a missing tag
+    /// reads `FALSE`). One step of `budget` is charged per rule.
+    pub(crate) fn step(
+        &mut self,
+        read: &dyn Fn(&str) -> Result<bool, PlcError>,
+        dt_ms: u64,
+        budget: &mut FuelBudget,
+    ) -> Result<BTreeMap<String, bool>, PlcError> {
         let mut writes = BTreeMap::new();
         for (rule, st) in self.rules.iter().zip(self.states.iter_mut()) {
-            let current = image.get(rule.when.trim()).copied().unwrap_or(false);
+            budget.consume(1, "plant rule")?;
+            let current = read(rule.when.trim())?;
             if current == rule.equals {
                 if st.active {
                     st.held_scans = st.held_scans.saturating_add(1);
@@ -121,6 +131,6 @@ impl Plant {
                 }
             }
         }
-        writes
+        Ok(writes)
     }
 }
