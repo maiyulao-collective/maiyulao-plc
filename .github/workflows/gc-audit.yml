@@ -80,12 +80,15 @@ jobs:
         id: machete
         continue-on-error: true
         run: |
-          set -uo pipefail
+          set -euo pipefail
           mkdir -p gc-audit
           cargo machete --version
           # exit 0 = clean, 1 = unused deps found (judged against the baseline below), 2 = error.
-          cargo machete --json > gc-audit/machete-raw.json
-          rc=$?
+          # `run:` executes under `bash -e`, so capture the status with `|| rc=$?` instead of a
+          # separate `rc=$?` line, which errexit never reaches when machete exits 1.
+          rc=0
+          cargo machete --json > gc-audit/machete-raw.json || rc=$?
+          echo "cargo-machete exit code: $rc"
           cat gc-audit/machete-raw.json
           if [ "$rc" -ge 2 ]; then echo "::error::cargo-machete failed (exit $rc)"; exit "$rc"; fi
           python3 scripts/ci/verify_bloat_gates.py --strict-ratchet \

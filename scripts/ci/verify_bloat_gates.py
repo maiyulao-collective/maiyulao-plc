@@ -292,6 +292,32 @@ def gate_g10(report: dict, baseline: dict, strict: bool) -> tuple[list[Finding],
     return out, summary
 
 
+def parse_machete_report(text: str) -> dict:
+    """Parse `cargo machete --json` stdout. A clean run prints `{}`, so empty or non-JSON
+    output means cargo-machete did not finish: raise instead of passing it off as clean.
+    Tolerates pretty-printed JSON and stray non-JSON lines before the object."""
+    text = text.strip()
+    if not text:
+        raise ValueError("empty cargo-machete report (a clean run prints `{}`)")
+    try:
+        report = json.loads(text)
+    except json.JSONDecodeError:
+        report, dec = None, json.JSONDecoder()
+        for i in (m.start() for m in re.finditer(r"(?m)^\{", text)):
+            try:
+                obj, end = dec.raw_decode(text, i)
+            except json.JSONDecodeError:
+                continue
+            if not text[end:].strip():
+                report = obj
+                break
+        if report is None:
+            raise ValueError("cargo-machete report is not JSON") from None
+    if not isinstance(report, dict) or not isinstance(report.get("crates", []), list):
+        raise ValueError("unexpected cargo-machete report schema")
+    return report
+
+
 def gate_machete(report: dict, baseline: dict) -> tuple[list[Finding], dict]:
     """`cargo machete --json` prints `{}` when clean, else `{"crates": [{package_name,
     manifest_path, unused, ignored_used}]}` (cargo-machete 0.10 src/printers/json.rs)."""
@@ -510,6 +536,17 @@ def self_test() -> int:
           evaluate(gate_machete(mrep({}), mb)[0], False, True) == 0
           and evaluate(gate_machete(mrep({}), mb)[0], True, True) == 1)
 
+    check("machete report parses compact, pretty and prefixed JSON",
+          parse_machete_report("{}") == {}
+          and parse_machete_report('{\n  "crates": []\n}') == {"crates": []}
+          and parse_machete_report('Analyzing...\n{"crates": []}\n') == {"crates": []})
+    for bad in ("", "   \n", "error: no such flag", "[]", '{"crates": 1}'):
+        try:
+            parse_machete_report(bad)
+            check(f"machete bad report {bad!r} rejected", False)
+        except ValueError:
+            pass
+
     # --- the real baseline file stays sane -------------------------------------------
     try:
         real = load_baseline()
@@ -528,7 +565,7 @@ def self_test() -> int:
     return 1 if failures else 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--strict-ratchet", action="store_true")
@@ -536,7 +573,7 @@ def main() -> int:
     ap.add_argument("--check-jscpd", metavar="REPORT", type=Path)
     ap.add_argument("--check-machete", metavar="REPORT", type=Path)
     ap.add_argument("--summary-json", metavar="PATH", type=Path)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
     baseline = load_baseline()
@@ -553,8 +590,11 @@ def main() -> int:
             args.summary_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         return rc
     if args.check_machete:
-        text = args.check_machete.read_text(encoding="utf-8").strip()
-        report = json.loads(text.splitlines()[-1]) if text else {}
+        try:
+            report = parse_machete_report(args.check_machete.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"bloat gate G11 (cargo-machete): FAILED - {exc}")
+            return 2
         findings, summary = gate_machete(report, baseline)
         rc = evaluate(findings, args.strict_ratchet, title="bloat gate G11 (cargo-machete)")
         if args.summary_json:

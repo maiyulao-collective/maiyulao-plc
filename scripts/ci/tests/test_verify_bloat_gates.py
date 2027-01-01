@@ -149,6 +149,25 @@ class ToolReportTests(unittest.TestCase):
         new = {"crates": [{"package_name": "plc-io", "manifest_path": "x", "unused": ["serde"], "ignored_used": []}]}
         self.assertEqual(vbg.evaluate(vbg.gate_machete(new, base)[0], False, quiet=True), 1)
 
+    def test_machete_report_parsing(self) -> None:
+        self.assertEqual(vbg.parse_machete_report("{}\n"), {})
+        pretty = json.dumps({"crates": [{"package_name": "plc-lint", "unused": ["thiserror"]}]}, indent=2)
+        self.assertEqual(vbg.parse_machete_report(pretty)["crates"][0]["unused"], ["thiserror"])
+        self.assertEqual(vbg.parse_machete_report("Analyzing dependencies...\n" + pretty)["crates"][0]["package_name"],
+                         "plc-lint")
+        for bad in ("", "\n", "error: unexpected argument", "[]", '{"crates": {}}', "{} trailing"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                vbg.parse_machete_report(bad)
+
+    def test_check_machete_cli_rejects_empty_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            empty = Path(td) / "machete-raw.json"
+            empty.write_text("", encoding="utf-8")
+            self.assertEqual(quiet(vbg.main, ["--check-machete", str(empty)]), 2)
+            ok = Path(td) / "ok.json"
+            ok.write_text(json.dumps({"crates": [{"package_name": "plc-lint", "unused": ["thiserror"]}]}), encoding="utf-8")
+            self.assertEqual(quiet(vbg.main, ["--strict-ratchet", "--check-machete", str(ok)]), 0)
+
 
 class RealRepoTests(unittest.TestCase):
     def test_self_test_passes(self) -> None:
@@ -182,6 +201,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", self.wf)
         self.assertRegex(self.wf, r'pull_request:\n    paths:\n(?:      - ".*"\n)*?      - "crates/\*\*"')
         self.assertNotIn("pull_request_target", self.wf)
+
+    def test_steps_capture_exit_codes_under_bash_e(self) -> None:
+        # GitHub runs `run:` with `bash -e {0}`; `set +e`-less `cmd; rc=$?` never reaches rc=$? on failure.
+        self.assertNotRegex(self.wf, r"(?m)^\s*rc=\$\?\s*$")
+        self.assertRegex(self.wf, r"cargo machete --json > gc-audit/machete-raw\.json \|\| rc=\$\?")
+        self.assertRegex(self.wf, r"(?m)^\s*rc=0\s*$")
 
     def test_runs_every_gate(self) -> None:
         for needle in ("verify_bloat_gates.py --self-test", "verify_bloat_gates.py --strict-ratchet",
