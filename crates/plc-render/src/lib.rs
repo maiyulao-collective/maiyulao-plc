@@ -3,6 +3,16 @@
 //! 2. Exact `RenderLayout` JSON bounding boxes for AI/VLM grounding
 //! 3. Optional raster PNG via `resvg` with cached system fonts
 //!
+//! Two entry families share one drawing core:
+//! * the legacy, infallible [`render_pou`] / [`render_layered_graph_labeled`]
+//!   (byte-for-byte unchanged output, unbounded internal budget);
+//! * the `L3 ViewIR` entry points [`render_semir_pou`] / [`render_semir_project`]
+//!   (see [`view`]) that read only a frozen `&SemIR`, meter every traversal,
+//!   layout and SVG byte against `&mut FuelBudget`, allocate a unique stable
+//!   `node_id` shared by the SVG `data-id`, the `layout.json` box and the
+//!   canonical text, and render structural marks (dead rungs, dangling pins)
+//!   visibly instead of dropping them.
+//!
 //! Text and attribute values are escaped by the `svg` crate (`&`, `<`, `>` in
 //! text nodes; additionally `"` and `'` in attributes). Characters that are
 //! illegal in XML 1.0 (C0 control characters other than whitespace) cannot be
@@ -11,7 +21,7 @@
 
 use petgraph::graph::NodeIndex;
 use petgraph::stable_graph::StableDiGraph;
-use plc_ir::{CoilKind, ContactKind, LdNode, PinBinding, Pou, PouBody, Rung};
+use plc_ir::{CoilKind, ContactKind, FuelBudget, LdNode, PinBinding, PlcError, Pou, PouBody, Rung};
 use resvg::{tiny_skia, usvg};
 use rust_sugiyama::configure::Config as SugiyamaConfig;
 use serde::{Deserialize, Serialize};
@@ -21,6 +31,9 @@ use svg::node::element::{Group, Line, Polygon, Polyline, Rectangle, Text};
 use svg::Document;
 use svg::Node as _;
 use thiserror::Error;
+
+pub mod view;
+pub use view::{render_semir_pou, render_semir_project, RenderOpts, ViewIR, ViewMark, ViewPou};
 
 // ---------------------------------------------------------------------------
 // Ladder geometry
@@ -77,6 +90,10 @@ const PARALLEL_EDGE_SEP: f64 = 10.0;
 /// Separation between successive detour routes (lanes and vertical runs).
 const DETOUR_SEP: f64 = 14.0;
 const EDGE_COLOR: &str = "#475569";
+/// Stroke of nodes / edges carrying a structural mark (dead rung, dangling pin, ...).
+const MARK_COLOR: &str = "#dc2626";
+/// Fill of nodes carrying a structural mark.
+const MARK_FILL: &str = "#fef2f2";
 
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -99,6 +116,10 @@ pub struct LayoutBox {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// Structural marks rendered on this node (`dead_rung`, `dangling_pin`, ...),
+    /// sorted; only the `ViewIR` entry points fill it, so legacy JSON is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<String>,
 }
 
 /// Machine-readable layout manifest paired with SVG output.
@@ -140,10 +161,54 @@ impl GraphEdge {
 }
 
 /// Render any [`Pou`] to structured SVG, bounding-box layout JSON, and canonical text.
+///
+/// Legacy, infallible entry point: it runs the shared drawing core with an
+/// unbounded internal budget and produces exactly the historical output. New
+/// code should read a frozen `SemIR` through [`render_semir_pou`] instead.
 pub fn render_pou(pou: &Pou) -> RenderedPou {
-    match &pou.body {
-        PouBody::Ladder(rungs) => render_ladder_pou(&pou.name, rungs),
+    let mut budget = Ctx::unbounded_budget();
+    let mut ctx = Ctx::legacy(&mut budget);
+    match render_body(&pou.name, &pou.body, &mut ctx) {
+        Ok(out) => out,
+        Err(e) => legacy_failure(&pou.name, &e),
+    }
+}
+
+/// Last-resort output of the infallible legacy API (unreachable in practice:
+/// the legacy budget is `u64::MAX` steps with unbounded depth and bytes).
+fn legacy_failure(title: &str, e: &PlcError) -> RenderedPou {
+    let mut budget = Ctx::unbounded_budget();
+    let mut ctx = Ctx::legacy(&mut budget);
+    let text = format!("render failed: {e}");
+    match render_text_card_impl(title, &text, &mut ctx) {
+        Ok(out) => out,
+        Err(_) => RenderedPou {
+            svg: String::new(),
+            layout: RenderLayout {
+                pou: title.to_string(),
+                width: 0.0,
+                height: 0.0,
+                boxes: Vec::new(),
+            },
+            canonical_text: text,
+        },
+    }
+}
+
+/// Dispatch one POU body to its renderer through the shared, metered core.
+pub(crate) fn render_body(
+    name: &str,
+    body: &PouBody,
+    ctx: &mut Ctx<'_>,
+) -> Result<RenderedPou, PlcError> {
+    ctx.step(1, "render pou")?;
+    match body {
+        PouBody::Ladder(rungs) => render_ladder_pou(name, rungs, ctx),
         PouBody::Fbd(graph) => {
+            ctx.step(
+                (graph.nodes.len() as u64).saturating_add(graph.edges.len() as u64),
+                "render fbd: collect",
+            )?;
             let nodes: Vec<(String, String)> = graph
                 .nodes
                 .iter()
@@ -167,9 +232,13 @@ pub fn render_pou(pou: &Pou) -> RenderedPou {
                     }
                 })
                 .collect();
-            render_layered_graph_labeled(&pou.name, "fbd", &nodes, &edges)
+            render_graph_body(name, "fbd", nodes, edges, ctx)
         }
         PouBody::Sfc(chart) => {
+            ctx.step(
+                (chart.steps.len() as u64).saturating_add(chart.transitions.len() as u64),
+                "render sfc: collect",
+            )?;
             // Initial step(s) first: layering starts from them, so the chart reads top-down.
             let mut steps: Vec<_> = chart.steps.iter().collect();
             steps.sort_by_key(|s| !s.initial);
@@ -187,13 +256,239 @@ pub fn render_pou(pou: &Pou) -> RenderedPou {
                     id: Some(t.id.clone()),
                 })
                 .collect();
-            render_layered_graph_labeled(&pou.name, "sfc", &nodes, &edges)
+            render_graph_body(name, "sfc", nodes, edges, ctx)
         }
         PouBody::StructuredText(src) | PouBody::InstructionList(src) => {
-            render_text_card(&pou.name, src)
+            render_text_card_impl(name, src, ctx)
         }
-        PouBody::Empty => render_text_card(&pou.name, "(empty POU)"),
+        PouBody::Empty => render_text_card_impl(name, "(empty POU)", ctx),
     }
+}
+
+/// FBD / SFC body: in `ViewIR` mode node ids are made unique and every edge
+/// endpoint that names no node becomes a visible `missing_endpoint`
+/// placeholder node, so dangling edges are drawn instead of skipped.
+fn render_graph_body(
+    name: &str,
+    kind: &str,
+    nodes: Vec<(String, String)>,
+    edges: Vec<GraphEdge>,
+    ctx: &mut Ctx<'_>,
+) -> Result<RenderedPou, PlcError> {
+    if !ctx.view {
+        return render_layered_graph_impl(name, kind, &nodes, &edges, ctx);
+    }
+    let (nodes, edges) = ctx.resolve_graph(nodes, edges)?;
+    render_layered_graph_impl(name, kind, &nodes, &edges, ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Metered rendering context
+// ---------------------------------------------------------------------------
+
+/// Rendering context shared by both entry families.
+///
+/// * every traversal / layout / emission step is charged to `budget`
+///   (`BUDGET_EXCEEDED` instead of OOM or runaway recursion);
+/// * `view == true` switches on the `L3 ViewIR` contract: unique `node_id`
+///   allocation, `data-id` on every node that owns a layout box (rungs, pins,
+///   edges, text bodies) and visual / metadata rendering of structural marks.
+///   With `view == false` the output is the historical one, byte for byte.
+pub(crate) struct Ctx<'b> {
+    budget: &'b mut FuelBudget,
+    pub(crate) view: bool,
+    used_ids: BTreeSet<String>,
+    next_suffix: BTreeMap<String, usize>,
+    /// Final node id -> mark names.
+    pub(crate) node_marks: BTreeMap<String, BTreeSet<String>>,
+    /// Source FBD node id -> mark names (resolved onto every node carrying that id).
+    pub(crate) raw_node_marks: BTreeMap<String, BTreeSet<String>>,
+    /// Source edge index -> mark names.
+    pub(crate) edge_marks: BTreeMap<usize, BTreeSet<String>>,
+    /// Rung number -> mark names.
+    pub(crate) rung_marks: BTreeMap<usize, BTreeSet<String>>,
+    /// Final node id -> `data-kind` override (placeholder nodes).
+    node_kinds: BTreeMap<String, String>,
+    /// View-derived findings: (mark, path, detail, node id).
+    pub(crate) view_findings: Vec<(String, String, String, String)>,
+    /// Source edge index -> final edge id.
+    pub(crate) edge_ids: BTreeMap<usize, String>,
+    /// Source FBD node id -> final node ids.
+    pub(crate) node_ids: BTreeMap<String, Vec<String>>,
+    /// Rung number -> final rung box ids.
+    pub(crate) rung_ids: BTreeMap<usize, Vec<String>>,
+    pub(crate) pou_path: String,
+    text_max_lines: usize,
+}
+
+impl<'b> Ctx<'b> {
+    pub(crate) fn unbounded_budget() -> FuelBudget {
+        FuelBudget::new(u64::MAX, usize::MAX, usize::MAX)
+    }
+
+    fn base(budget: &'b mut FuelBudget, view: bool, text_max_lines: usize) -> Self {
+        Self {
+            budget,
+            view,
+            used_ids: BTreeSet::new(),
+            next_suffix: BTreeMap::new(),
+            node_marks: BTreeMap::new(),
+            raw_node_marks: BTreeMap::new(),
+            edge_marks: BTreeMap::new(),
+            rung_marks: BTreeMap::new(),
+            node_kinds: BTreeMap::new(),
+            view_findings: Vec::new(),
+            edge_ids: BTreeMap::new(),
+            node_ids: BTreeMap::new(),
+            rung_ids: BTreeMap::new(),
+            pou_path: String::new(),
+            text_max_lines,
+        }
+    }
+
+    pub(crate) fn legacy(budget: &'b mut FuelBudget) -> Self {
+        Self::base(budget, false, TEXT_CARD_MAX_LINES)
+    }
+
+    pub(crate) fn view(
+        budget: &'b mut FuelBudget,
+        text_max_lines: usize,
+        pou_path: String,
+    ) -> Self {
+        let mut ctx = Self::base(budget, true, text_max_lines);
+        ctx.pou_path = pou_path;
+        ctx
+    }
+
+    pub(crate) fn step(&mut self, n: u64, what: &str) -> Result<(), PlcError> {
+        self.budget.consume(n, what)
+    }
+
+    fn depth(&self, depth: usize, what: &str) -> Result<(), PlcError> {
+        self.budget.check_depth(depth, what)
+    }
+
+    pub(crate) fn bytes(&mut self, n: usize, what: &str) -> Result<(), PlcError> {
+        self.budget.consume_bytes(n, what)
+    }
+
+    /// Stable node id. Legacy mode returns the source id untouched. `ViewIR`
+    /// mode returns the XML-safe source id on first use and `id~k` (smallest
+    /// free `k`, deterministic in drawing order) for empty or repeated ids.
+    pub(crate) fn alloc(&mut self, raw: &str) -> Result<String, PlcError> {
+        if !self.view {
+            return Ok(raw.to_string());
+        }
+        self.step(1, "allocate node id")?;
+        let safe = xml_safe(raw);
+        if !safe.is_empty() && self.used_ids.insert(safe.clone()) {
+            return Ok(safe);
+        }
+        let base = if safe.is_empty() {
+            "node".to_string()
+        } else {
+            safe
+        };
+        let mut k = self.next_suffix.get(&base).copied().unwrap_or(1);
+        loop {
+            self.step(1, "allocate node id suffix")?;
+            let cand = format!("{base}~{k}");
+            k = k.saturating_add(1);
+            if self.used_ids.insert(cand.clone()) {
+                self.next_suffix.insert(base, k);
+                return Ok(cand);
+            }
+        }
+    }
+
+    fn marks_of(&self, id: &str) -> Vec<String> {
+        self.node_marks
+            .get(id)
+            .map(|m| m.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn kind_of<'k>(&'k self, id: &str, default: &'k str) -> &'k str {
+        self.node_kinds
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or(default)
+    }
+
+    /// Unique node ids, placeholder nodes for unknown edge endpoints, unique
+    /// edge ids; marks keyed by source id / edge index move onto final ids.
+    fn resolve_graph(
+        &mut self,
+        nodes: Vec<(String, String)>,
+        edges: Vec<GraphEdge>,
+    ) -> Result<ResolvedGraph, PlcError> {
+        let mut out_nodes = Vec::with_capacity(nodes.len());
+        let mut first: BTreeMap<String, String> = BTreeMap::new();
+        for (raw, label) in nodes {
+            let id = self.alloc(&raw)?;
+            if let Some(m) = self.raw_node_marks.get(&raw).cloned() {
+                self.node_marks.entry(id.clone()).or_default().extend(m);
+            }
+            self.node_ids
+                .entry(raw.clone())
+                .or_default()
+                .push(id.clone());
+            first.entry(raw).or_insert_with(|| id.clone());
+            out_nodes.push((id, label));
+        }
+        let mut out_edges = Vec::with_capacity(edges.len());
+        for (i, e) in edges.into_iter().enumerate() {
+            self.step(1, "resolve edge")?;
+            let mut ends = Vec::with_capacity(2);
+            for end in [&e.from, &e.to] {
+                let id = match first.get(end) {
+                    Some(id) => id.clone(),
+                    None => {
+                        let id = self.alloc(&format!("missing:{end}"))?;
+                        self.node_kinds
+                            .insert(id.clone(), "missing_endpoint".into());
+                        self.node_marks
+                            .entry(id.clone())
+                            .or_default()
+                            .insert("missing_endpoint".into());
+                        self.view_findings.push((
+                            "missing_endpoint".into(),
+                            format!("{}/edges/{i}", self.pou_path),
+                            format!("edge endpoint `{end}` does not exist (drawn as placeholder)"),
+                            id.clone(),
+                        ));
+                        first.insert(end.clone(), id.clone());
+                        out_nodes.push((id.clone(), format!("? {end}")));
+                        id
+                    }
+                };
+                ends.push(id);
+            }
+            let raw_id = e.id.clone().unwrap_or_else(|| format!("edge:{i}"));
+            let id = self.alloc(&raw_id)?;
+            if let Some(m) = self.edge_marks.get(&i).cloned() {
+                self.node_marks.entry(id.clone()).or_default().extend(m);
+            }
+            self.edge_ids.insert(i, id.clone());
+            let mut it = ends.into_iter();
+            let (from, to) = (it.next().unwrap_or_default(), it.next().unwrap_or_default());
+            out_edges.push(GraphEdge {
+                from,
+                to,
+                label: e.label,
+                id: Some(id),
+            });
+        }
+        Ok((out_nodes, out_edges))
+    }
+}
+
+/// Nodes `(id, label)` and edges with unique, final ids (`ViewIR` mode).
+type ResolvedGraph = (Vec<(String, String)>, Vec<GraphEdge>);
+
+/// `data-mark` attribute value: sorted, space separated.
+fn mark_attr(marks: &[String]) -> String {
+    marks.join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -283,15 +578,35 @@ fn wire(x1: f64, y1: f64, x2: f64, y2: f64) -> Line {
 // ---------------------------------------------------------------------------
 
 /// Deterministic power-rail Ladder Diagram renderer (never uses generic force/Sugiyama layout).
-fn render_ladder_pou(pou_name: &str, rungs: &[Rung]) -> RenderedPou {
+fn render_ladder_pou(
+    pou_name: &str,
+    rungs: &[Rung],
+    ctx: &mut Ctx<'_>,
+) -> Result<RenderedPou, PlcError> {
     let mut boxes = Vec::new();
     let mut canonical_lines = Vec::new();
     let title = xml_safe(&format!("POU: {pou_name} (LD)"));
+    ctx.step(rungs.len() as u64, "render ladder: headers")?;
+    let rung_marks: Vec<Vec<String>> = rungs
+        .iter()
+        .map(|r| {
+            ctx.rung_marks
+                .get(&r.number)
+                .map(|m| m.iter().cloned().collect())
+                .unwrap_or_default()
+        })
+        .collect();
     let headers: Vec<String> = rungs
         .iter()
-        .map(|rung| {
+        .zip(&rung_marks)
+        .map(|(rung, marks)| {
+            let flag = if marks.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", marks.join(", "))
+            };
             xml_safe(&format!(
-                "R{}{}",
+                "R{}{}{flag}",
                 rung.number,
                 rung.comment
                     .as_deref()
@@ -306,7 +621,7 @@ fn render_ladder_pou(pou_name: &str, rungs: &[Rung]) -> RenderedPou {
     let mut inner_w = 4.0 * CELL_W;
     let mut rung_heights: Vec<f64> = Vec::with_capacity(rungs.len());
     for (rung, header) in rungs.iter().zip(&headers) {
-        let size = measure_ld(&rung.root);
+        let size = measure_ld(&rung.root, ctx, 0)?;
         inner_w = inner_w.max(size.w).max(text_width(header, 11.0) + 16.0);
         rung_heights.push(size.h.max(BRANCH_H) + RUNG_PAD_Y);
     }
@@ -353,7 +668,9 @@ fn render_ladder_pou(pou_name: &str, rungs: &[Rung]) -> RenderedPou {
     }
 
     let mut cursor_y = 52.0;
-    for ((rung, header), rh) in rungs.iter().zip(headers).zip(rung_heights) {
+    for (((rung, header), rh), marks) in rungs.iter().zip(headers).zip(rung_heights).zip(rung_marks)
+    {
+        ctx.step(1, "render rung")?;
         canonical_lines.push(format!(
             "Rung {}: {}",
             rung.number,
@@ -361,13 +678,63 @@ fn render_ladder_pou(pou_name: &str, rungs: &[Rung]) -> RenderedPou {
         ));
         let base_y = cursor_y + 28.0;
         let mut g = Group::new().set("data-rung", rung.number);
+        if ctx.view {
+            // Each rung is a node of its own: dead / duplicate / redundant /
+            // unresolved findings live on it, drawn as a dashed band.
+            let rid = ctx.alloc(&format!("rung:{}", rung.number))?;
+            ctx.rung_ids
+                .entry(rung.number)
+                .or_default()
+                .push(rid.clone());
+            g = g.set("data-id", rid.as_str()).set("data-kind", "RUNG");
+            let band = (
+                RAIL_PAD_X + 2.0,
+                cursor_y,
+                right_rail - RAIL_PAD_X - 4.0,
+                (rh - 16.0).max(1.0),
+            );
+            if !marks.is_empty() {
+                let dead = marks.iter().any(|m| m == "dead_rung");
+                g = g.set("data-mark", mark_attr(&marks));
+                g.append(
+                    Rectangle::new()
+                        .set("x", band.0)
+                        .set("y", band.1)
+                        .set("width", band.2)
+                        .set("height", band.3)
+                        .set("fill", if dead { "#fef2f2" } else { "#fffbeb" })
+                        .set("stroke", if dead { "#dc2626" } else { "#d97706" })
+                        .set("stroke-width", 1.2)
+                        .set("stroke-dasharray", "6 4")
+                        .set("data-kind", "mark"),
+                );
+            }
+            boxes.push(LayoutBox {
+                id: rid,
+                kind: "RUNG".into(),
+                label: format!("Rung {}", rung.number),
+                rung: Some(rung.number),
+                x: band.0,
+                y: band.1,
+                w: band.2,
+                h: band.3,
+                marks: marks.clone(),
+            });
+        }
         g.append(
             Text::new(header)
                 .set("x", RAIL_PAD_X + 8.0)
                 .set("y", cursor_y + 12.0)
                 .set("font-family", MONO_FONT)
                 .set("font-size", 11)
-                .set("fill", "#4b5563"),
+                .set(
+                    "fill",
+                    if marks.is_empty() {
+                        "#4b5563"
+                    } else {
+                        "#b91c1c"
+                    },
+                ),
         );
 
         let end_x = draw_ld_node(
@@ -377,7 +744,9 @@ fn render_ladder_pou(pou_name: &str, rungs: &[Rung]) -> RenderedPou {
             RAIL_PAD_X,
             base_y,
             &mut boxes,
-        );
+            ctx,
+            0,
+        )?;
         // Connect tail wire to right power rail
         if end_x < right_rail {
             g.append(wire(end_x, base_y + WIRE_DY, right_rail, base_y + WIRE_DY));
@@ -386,8 +755,10 @@ fn render_ladder_pou(pou_name: &str, rungs: &[Rung]) -> RenderedPou {
         cursor_y += rh;
     }
 
-    RenderedPou {
-        svg: doc.to_string(),
+    let svg = doc.to_string();
+    ctx.bytes(svg.len(), "render ladder: svg bytes")?;
+    Ok(RenderedPou {
+        svg,
         layout: RenderLayout {
             pou: pou_name.to_string(),
             width,
@@ -395,7 +766,7 @@ fn render_ladder_pou(pou_name: &str, rungs: &[Rung]) -> RenderedPou {
             boxes,
         },
         canonical_text: canonical_lines.join("\n"),
-    }
+    })
 }
 
 /// Measured footprint of an LD sub-tree: `w` horizontal span, `h` vertical
@@ -509,8 +880,10 @@ fn block_spec(node: &LdNode) -> Option<BlockSpec<'_>> {
     }
 }
 
-fn measure_ld(node: &LdNode) -> LdSize {
-    match node {
+fn measure_ld(node: &LdNode, ctx: &mut Ctx<'_>, depth: usize) -> Result<LdSize, PlcError> {
+    ctx.depth(depth, "measure ladder")?;
+    ctx.step(1, "measure ladder node")?;
+    Ok(match node {
         LdNode::Empty => LdSize {
             w: 0.0,
             h: BRANCH_H,
@@ -519,18 +892,27 @@ fn measure_ld(node: &LdNode) -> LdSize {
             w: ld_element_width(operand),
             h: BRANCH_H,
         },
-        LdNode::Block { .. } => block_spec(node)
-            .map(|s| block_metrics(&s))
-            .map(|m| LdSize {
-                w: m.width,
-                h: m.pitch,
-            })
-            .unwrap_or(LdSize {
-                w: CELL_W,
-                h: BRANCH_H,
-            }),
+        LdNode::Block { .. } => {
+            let pins = block_spec(node)
+                .map(|s| s.inputs.len().saturating_add(s.outputs.len()))
+                .unwrap_or(0);
+            ctx.step(pins as u64, "measure ladder block pins")?;
+            block_spec(node)
+                .map(|s| block_metrics(&s))
+                .map(|m| LdSize {
+                    w: m.width,
+                    h: m.pitch,
+                })
+                .unwrap_or(LdSize {
+                    w: CELL_W,
+                    h: BRANCH_H,
+                })
+        }
         LdNode::Series { items } => {
-            let sizes: Vec<LdSize> = items.iter().map(measure_ld).collect();
+            let mut sizes = Vec::with_capacity(items.len());
+            for item in items {
+                sizes.push(measure_ld(item, ctx, depth.saturating_add(1))?);
+            }
             LdSize {
                 w: sizes.iter().map(|s| s.w).sum(),
                 h: sizes.iter().map(|s| s.h).fold(BRANCH_H, f64::max),
@@ -538,20 +920,24 @@ fn measure_ld(node: &LdNode) -> LdSize {
         }
         LdNode::Parallel { branches } => {
             if branches.is_empty() {
-                return LdSize {
+                return Ok(LdSize {
                     w: 0.0,
                     h: BRANCH_H,
-                };
+                });
             }
-            let sizes: Vec<LdSize> = branches.iter().map(measure_ld).collect();
+            let mut sizes = Vec::with_capacity(branches.len());
+            for b in branches {
+                sizes.push(measure_ld(b, ctx, depth.saturating_add(1))?);
+            }
             LdSize {
                 w: sizes.iter().map(|s| s.w).fold(0.0, f64::max) + 2.0 * PAR_PAD_X,
                 h: sizes.iter().map(|s| s.h).sum::<f64>().max(BRANCH_H),
             }
         }
-    }
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_ld_node(
     parent: &mut Group,
     node: &LdNode,
@@ -559,22 +945,35 @@ fn draw_ld_node(
     x: f64,
     y: f64,
     boxes: &mut Vec<LayoutBox>,
-) -> f64 {
+    ctx: &mut Ctx<'_>,
+    depth: usize,
+) -> Result<f64, PlcError> {
+    ctx.depth(depth, "draw ladder")?;
+    ctx.step(1, "draw ladder node")?;
     let mid_y = y + WIRE_DY;
-    match node {
+    Ok(match node {
         LdNode::Empty => x,
         LdNode::Series { items } => {
             let mut cur_x = x;
             for item in items {
-                cur_x = draw_ld_node(parent, item, rung_num, cur_x, y, boxes);
+                cur_x = draw_ld_node(
+                    parent,
+                    item,
+                    rung_num,
+                    cur_x,
+                    y,
+                    boxes,
+                    ctx,
+                    depth.saturating_add(1),
+                )?;
             }
             cur_x
         }
         LdNode::Parallel { branches } => {
             if branches.is_empty() {
-                return x;
+                return Ok(x);
             }
-            let span_w = measure_ld(node).w;
+            let span_w = measure_ld(node, ctx, depth)?.w;
             let end_x = x + span_w;
             let left_bus = x + PAR_PAD_X;
             let right_bus = end_x - PAR_PAD_X;
@@ -583,13 +982,22 @@ fn draw_ld_node(
             for br in branches {
                 let bm = cur_y + WIRE_DY;
                 branch_mids.push(bm);
-                let bx = draw_ld_node(parent, br, rung_num, left_bus, cur_y, boxes);
+                let bx = draw_ld_node(
+                    parent,
+                    br,
+                    rung_num,
+                    left_bus,
+                    cur_y,
+                    boxes,
+                    ctx,
+                    depth.saturating_add(1),
+                )?;
                 if bx < right_bus {
                     parent.append(wire(bx, bm, right_bus, bm));
                 }
                 // Each branch advances by its own measured pitch, so tall blocks
                 // never collide with the branch below.
-                cur_y += measure_ld(br).h;
+                cur_y += measure_ld(br, ctx, depth.saturating_add(1))?.h;
             }
             if let (Some(&first_m), Some(&last_m)) = (branch_mids.first(), branch_mids.last()) {
                 parent.append(wire(left_bus, first_m, left_bus, last_m));
@@ -618,7 +1026,7 @@ fn draw_ld_node(
                 sym_color: "#0f172a",
                 label_color: "#1d4ed8",
             };
-            draw_ld_element(parent, &elem, rung_num, x, y, boxes)
+            draw_ld_element(parent, &elem, rung_num, x, y, boxes, ctx)?
         }
         LdNode::Coil {
             id,
@@ -639,13 +1047,13 @@ fn draw_ld_node(
                 sym_color: "#991b1b",
                 label_color: "#b91c1c",
             };
-            draw_ld_element(parent, &elem, rung_num, x, y, boxes)
+            draw_ld_element(parent, &elem, rung_num, x, y, boxes, ctx)?
         }
         LdNode::Block { .. } => match block_spec(node) {
-            Some(spec) => draw_ld_block(parent, &spec, rung_num, x, y, boxes),
+            Some(spec) => draw_ld_block(parent, &spec, rung_num, x, y, boxes, ctx)?,
             None => x,
         },
-    }
+    })
 }
 
 /// A two-terminal LD element (contact or coil).
@@ -665,15 +1073,24 @@ fn draw_ld_element(
     x: f64,
     y: f64,
     boxes: &mut Vec<LayoutBox>,
-) -> f64 {
+    ctx: &mut Ctx<'_>,
+) -> Result<f64, PlcError> {
+    ctx.step(1, "draw ladder element")?;
+    let id = ctx.alloc(e.id)?;
+    let attr_id = if ctx.view { id.clone() } else { xml_safe(e.id) };
+    let marks = ctx.marks_of(&id);
     let mid_y = y + WIRE_DY;
     let w = ld_element_width(e.operand);
     let cx = x + w / 2.0;
     let operand = xml_safe(e.operand);
-    let eg = Group::new()
-        .set("data-id", xml_safe(e.id))
+    let mut eg = Group::new()
+        .set("data-id", attr_id)
         .set("data-tag", operand.as_str())
-        .set("data-kind", e.kind)
+        .set("data-kind", e.kind);
+    if !marks.is_empty() {
+        eg = eg.set("data-mark", mark_attr(&marks));
+    }
+    let eg = eg
         .add(wire(x, mid_y, cx - 18.0, mid_y))
         .add(wire(cx + 18.0, mid_y, x + w, mid_y))
         .add(
@@ -696,7 +1113,7 @@ fn draw_ld_element(
         );
     parent.append(eg);
     boxes.push(LayoutBox {
-        id: e.id.to_string(),
+        id,
         kind: e.kind.to_string(),
         label: e.operand.to_string(),
         rung: Some(rung_num),
@@ -704,8 +1121,9 @@ fn draw_ld_element(
         y: y - 8.0,
         w: w - 16.0,
         h: 40.0,
+        marks,
     });
-    x + w
+    Ok(x + w)
 }
 
 /// Draw an IEC 61131-3 LD function / function block call: optional instance
@@ -719,7 +1137,20 @@ fn draw_ld_block(
     x: f64,
     y: f64,
     boxes: &mut Vec<LayoutBox>,
-) -> f64 {
+    ctx: &mut Ctx<'_>,
+) -> Result<f64, PlcError> {
+    ctx.step(
+        1u64.saturating_add(spec.inputs.len() as u64)
+            .saturating_add(spec.outputs.len() as u64),
+        "draw ladder block",
+    )?;
+    let block_id = ctx.alloc(spec.id)?;
+    let attr_id = if ctx.view {
+        block_id.clone()
+    } else {
+        xml_safe(spec.id)
+    };
+    let marks = ctx.marks_of(&block_id);
     let m = block_metrics(spec);
     let mid_y = y + WIRE_DY;
     let ox = x + (m.width - m.inner_w()) / 2.0;
@@ -731,11 +1162,14 @@ fn draw_ld_block(
 
     let name = xml_safe(spec.name);
     let mut eg = Group::new()
-        .set("data-id", xml_safe(spec.id))
+        .set("data-id", attr_id)
         .set("data-kind", "BLOCK")
         .set("data-type", name.as_str());
     if let Some(inst) = spec.instance {
         eg = eg.set("data-tag", xml_safe(inst));
+    }
+    if !marks.is_empty() {
+        eg = eg.set("data-mark", mark_attr(&marks));
     }
     eg = eg
         .add(wire(x, mid_y, box_x, mid_y))
@@ -798,12 +1232,22 @@ fn draw_ld_block(
         let py = pin_y(i);
         let pin = xml_safe(&p.pin);
         let operand = xml_safe(&p.operand);
+        let pin_id = ctx.alloc(&format!("{}.in.{}", block_id, p.pin))?;
+        let pin_marks = ctx.marks_of(&pin_id);
+        let mut pg = Group::new()
+            .set("data-pin", pin.as_str())
+            .set("data-dir", "in")
+            .set("data-tag", operand.as_str());
+        if ctx.view {
+            pg = pg
+                .set("data-id", pin_id.as_str())
+                .set("data-kind", "PIN_IN");
+        }
+        if !pin_marks.is_empty() {
+            pg = pg.set("data-mark", mark_attr(&pin_marks));
+        }
         eg = eg.add(
-            Group::new()
-                .set("data-pin", pin.as_str())
-                .set("data-dir", "in")
-                .set("data-tag", operand.as_str())
-                .add(wire(ox, py, box_x, py))
+            pg.add(wire(ox, py, box_x, py))
                 .add(
                     Text::new(operand.as_str())
                         .set("x", box_x - 4.0)
@@ -823,7 +1267,7 @@ fn draw_ld_block(
                 ),
         );
         pin_boxes.push(LayoutBox {
-            id: format!("{}.in.{}", spec.id, p.pin),
+            id: pin_id,
             kind: "PIN_IN".into(),
             label: format!("{}:={}", p.pin, p.operand),
             rung: Some(rung_num),
@@ -831,18 +1275,29 @@ fn draw_ld_block(
             y: py - 12.0,
             w: m.stub_in,
             h: 16.0,
+            marks: pin_marks,
         });
     }
     for (i, p) in spec.outputs.iter().enumerate() {
         let py = pin_y(i);
         let pin = xml_safe(&p.pin);
         let operand = xml_safe(&p.operand);
+        let pin_id = ctx.alloc(&format!("{}.out.{}", block_id, p.pin))?;
+        let pin_marks = ctx.marks_of(&pin_id);
+        let mut pg = Group::new()
+            .set("data-pin", pin.as_str())
+            .set("data-dir", "out")
+            .set("data-tag", operand.as_str());
+        if ctx.view {
+            pg = pg
+                .set("data-id", pin_id.as_str())
+                .set("data-kind", "PIN_OUT");
+        }
+        if !pin_marks.is_empty() {
+            pg = pg.set("data-mark", mark_attr(&pin_marks));
+        }
         eg = eg.add(
-            Group::new()
-                .set("data-pin", pin.as_str())
-                .set("data-dir", "out")
-                .set("data-tag", operand.as_str())
-                .add(wire(box_right, py, box_right + m.stub_out, py))
+            pg.add(wire(box_right, py, box_right + m.stub_out, py))
                 .add(
                     Text::new(operand.as_str())
                         .set("x", box_right + 4.0)
@@ -862,7 +1317,7 @@ fn draw_ld_block(
                 ),
         );
         pin_boxes.push(LayoutBox {
-            id: format!("{}.out.{}", spec.id, p.pin),
+            id: pin_id,
             kind: "PIN_OUT".into(),
             label: format!("{}=>{}", p.pin, p.operand),
             rung: Some(rung_num),
@@ -870,13 +1325,14 @@ fn draw_ld_block(
             y: py - 12.0,
             w: m.stub_out,
             h: 16.0,
+            marks: pin_marks,
         });
     }
     parent.append(eg);
 
     // Outer bounding box: instance label + pin stubs + body.
     boxes.push(LayoutBox {
-        id: spec.id.to_string(),
+        id: block_id,
         kind: "BLOCK".into(),
         label: match spec.instance {
             Some(inst) => format!("{inst}: {}", spec.name),
@@ -887,9 +1343,10 @@ fn draw_ld_block(
         y: bb_top,
         w: bb_right - bb_left,
         h: box_top + m.body_h - bb_top,
+        marks,
     });
     boxes.extend(pin_boxes);
-    x + m.width
+    Ok(x + m.width)
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,6 +1549,23 @@ pub fn render_layered_graph_labeled(
     nodes: &[(String, String)],
     edges: &[GraphEdge],
 ) -> RenderedPou {
+    let mut budget = Ctx::unbounded_budget();
+    let mut ctx = Ctx::legacy(&mut budget);
+    match render_layered_graph_impl(title, kind, nodes, edges, &mut ctx) {
+        Ok(out) => out,
+        Err(e) => legacy_failure(title, &e),
+    }
+}
+
+fn render_layered_graph_impl(
+    title: &str,
+    kind: &str,
+    nodes: &[(String, String)],
+    edges: &[GraphEdge],
+    ctx: &mut Ctx<'_>,
+) -> Result<RenderedPou, PlcError> {
+    let ve = (nodes.len() as u64).saturating_add(edges.len() as u64);
+    ctx.step(ve, "layered graph: build")?;
     let mut g = StableDiGraph::<(String, String), ()>::new();
     let mut idx_map: BTreeMap<String, NodeIndex> = BTreeMap::new();
     let mut unique_nodes: Vec<(&str, &str)> = Vec::new();
@@ -1106,6 +1580,7 @@ pub fn render_layered_graph_labeled(
     // order) and keep back edges out of the layering, so loops such as an SFC
     // return-to-initial-step are drawn as detours while the chart flows top-down
     // from its first (initial) node.
+    ctx.step(ve, "layered graph: cycle breaking")?;
     let back_edges = find_back_edges(&unique_nodes, &idx_map, edges);
     let mut seen_pairs = BTreeSet::new();
     for e in edges {
@@ -1135,6 +1610,14 @@ pub fn render_layered_graph_labeled(
     let layouts = if g.edge_count() == 0 {
         Vec::new()
     } else {
+        // Sugiyama (layering + crossing reduction + coordinates) cannot be metered
+        // from inside the library, so its worst case is charged up front.
+        let v = g.node_count() as u64;
+        let e = g.edge_count() as u64;
+        ctx.step(
+            v.saturating_mul(e).saturating_add(v).saturating_add(e),
+            "layered graph: sugiyama layout",
+        )?;
         rust_sugiyama::from_graph(
             &g,
             &|_idx: NodeIndex, v: &(String, String)| (graph_node_width(&v.1), NODE_H),
@@ -1153,6 +1636,7 @@ pub fn render_layered_graph_labeled(
         if coords.is_empty() {
             continue;
         }
+        ctx.step(coords.len() as u64, "layered graph: place component")?;
         let mut ys: Vec<f64> = coords.iter().map(|(_, (_, y))| *y).collect();
         ys.sort_by(f64::total_cmp);
         ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
@@ -1263,6 +1747,7 @@ pub fn render_layered_graph_labeled(
     let mut max_bottom = layer_y(max_layers.saturating_sub(1)) + NODE_H / 2.0;
 
     for (ei, e) in edges.iter().enumerate() {
+        ctx.step(1, "layered graph: route edge")?;
         let (Some(a), Some(b)) = (
             idx_map.get(&e.from).and_then(|ni| rects.get(ni)).copied(),
             idx_map.get(&e.to).and_then(|ni| rects.get(ni)).copied(),
@@ -1276,6 +1761,25 @@ pub fn render_layered_graph_labeled(
         if let Some(id) = &e.id {
             eg = eg.set("data-edge-id", xml_safe(id));
         }
+        let edge_marks =
+            e.id.as_deref()
+                .map(|id| ctx.marks_of(id))
+                .unwrap_or_default();
+        let edge_color = if edge_marks.is_empty() {
+            EDGE_COLOR
+        } else {
+            MARK_COLOR
+        };
+        if ctx.view {
+            if let Some(id) = &e.id {
+                eg = eg.set("data-id", id.as_str());
+            }
+        }
+        if !edge_marks.is_empty() {
+            eg = eg.set("data-mark", mark_attr(&edge_marks));
+        }
+        // Extent of the drawn route (ViewIR edge box).
+        let mut route: Vec<(f64, f64)> = Vec::new();
         let straight = is_straight(e, &a, &b);
         let label_anchor: (f64, f64) = if straight {
             let canonical_forward = e.from <= e.to;
@@ -1303,17 +1807,18 @@ pub fn render_layered_graph_labeled(
             let start = rect_exit(&a, pa, u);
             let tip = rect_exit(&b, pb, (-u.0, -u.1));
             let shaft_end = (tip.0 - u.0 * ARROW_LEN, tip.1 - u.1 * ARROW_LEN);
-            eg = eg
-                .add(
-                    Line::new()
-                        .set("x1", start.0)
-                        .set("y1", start.1)
-                        .set("x2", shaft_end.0)
-                        .set("y2", shaft_end.1)
-                        .set("stroke", EDGE_COLOR)
-                        .set("stroke-width", 1.8),
-                )
-                .add(arrow_head(tip, u));
+            let mut shaft = Line::new()
+                .set("x1", start.0)
+                .set("y1", start.1)
+                .set("x2", shaft_end.0)
+                .set("y2", shaft_end.1)
+                .set("stroke", edge_color)
+                .set("stroke-width", 1.8);
+            if !edge_marks.is_empty() {
+                shaft = shaft.set("stroke-dasharray", "5 3");
+            }
+            eg = eg.add(shaft).add(arrow_head(tip, u));
+            route.extend([start, tip]);
             ((start.0 + tip.0) / 2.0, (start.1 + tip.1) / 2.0)
         } else {
             // Orthogonal detour: leave the source through its bottom into the channel
@@ -1338,15 +1843,17 @@ pub fn render_layered_graph_labeled(
                 (tx, lane_above),
                 (tx, b.top() - ARROW_LEN),
             ];
-            eg = eg
-                .add(
-                    Polyline::new()
-                        .set("points", fmt_points(&pts))
-                        .set("fill", "none")
-                        .set("stroke", EDGE_COLOR)
-                        .set("stroke-width", 1.8),
-                )
-                .add(arrow_head(tip, (0.0, 1.0)));
+            let mut poly = Polyline::new()
+                .set("points", fmt_points(&pts))
+                .set("fill", "none")
+                .set("stroke", edge_color)
+                .set("stroke-width", 1.8);
+            if !edge_marks.is_empty() {
+                poly = poly.set("stroke-dasharray", "5 3");
+            }
+            eg = eg.add(poly).add(arrow_head(tip, (0.0, 1.0)));
+            route.extend(pts);
+            route.push(tip);
             max_right = max_right.max(run_x);
             max_bottom = max_bottom.max(lane_below);
             (runs_right, (lane_below + lane_above) / 2.0)
@@ -1366,19 +1873,53 @@ pub fn render_layered_graph_labeled(
             eg = eg.add(bg).add(txt);
             max_right = max_right.max(cx + w / 2.0);
             max_bottom = max_bottom.max(cy + h / 2.0);
-            label_boxes.push(LayoutBox {
-                id: e
-                    .id
-                    .clone()
-                    .unwrap_or_else(|| format!("{}->{}#{ei}", e.from, e.to)),
-                kind: "edge_label".into(),
-                label: label.to_string(),
-                rung: None,
-                x: cx - w / 2.0,
-                y: cy - h / 2.0,
-                w,
-                h,
-            });
+            route.extend([(cx - w / 2.0, cy - h / 2.0), (cx + w / 2.0, cy + h / 2.0)]);
+            if !ctx.view {
+                label_boxes.push(LayoutBox {
+                    id: e
+                        .id
+                        .clone()
+                        .unwrap_or_else(|| format!("{}->{}#{ei}", e.from, e.to)),
+                    kind: "edge_label".into(),
+                    label: label.to_string(),
+                    rung: None,
+                    x: cx - w / 2.0,
+                    y: cy - h / 2.0,
+                    w,
+                    h,
+                    marks: Vec::new(),
+                });
+            }
+        }
+        if ctx.view {
+            // Every edge owns exactly one box (route + label) under its stable id.
+            let pad = ARROW_HALF_W;
+            let x0 = route.iter().map(|p| p.0).fold(f64::INFINITY, f64::min) - pad;
+            let y0 = route.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) - pad;
+            let x1 = route.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max) + pad;
+            let y1 = route.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max) + pad;
+            if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+                label_boxes.push(LayoutBox {
+                    id: e
+                        .id
+                        .clone()
+                        .unwrap_or_else(|| format!("{}->{}#{ei}", e.from, e.to)),
+                    kind: "edge".into(),
+                    label: e
+                        .label
+                        .clone()
+                        .filter(|l| !l.trim().is_empty())
+                        .unwrap_or_else(|| format!("{} -> {}", e.from, e.to)),
+                    rung: None,
+                    x: x0.max(0.0),
+                    y: y0.max(0.0),
+                    w: (x1 - x0.max(0.0)).max(1.0),
+                    h: (y1 - y0.max(0.0)).max(1.0),
+                    marks: edge_marks.clone(),
+                });
+                max_right = max_right.max(x1);
+                max_bottom = max_bottom.max(y1);
+            }
         }
         edge_groups.push(eg);
     }
@@ -1417,50 +1958,74 @@ pub fn render_layered_graph_labeled(
 
     let mut boxes = Vec::new();
     for (id, label) in &unique_nodes {
+        ctx.step(1, "layered graph: draw node")?;
         let Some(r) = idx_map.get(*id).and_then(|ni| rects.get(ni)).copied() else {
             continue;
         };
         let safe_label = xml_safe(label);
+        let node_kind = ctx.kind_of(id, kind).to_string();
+        let marks = ctx.marks_of(id);
+        let mut rect = Rectangle::new()
+            .set("x", r.left())
+            .set("y", r.top())
+            .set("width", r.w)
+            .set("height", r.h)
+            .set("rx", 6)
+            .set(
+                "fill",
+                if marks.is_empty() {
+                    "#f8fafc"
+                } else {
+                    MARK_FILL
+                },
+            )
+            .set(
+                "stroke",
+                if marks.is_empty() {
+                    "#0f172a"
+                } else {
+                    MARK_COLOR
+                },
+            )
+            .set("stroke-width", 1.5);
+        if !marks.is_empty() {
+            rect = rect.set("stroke-dasharray", "5 3");
+        }
+        let mut ng = Group::new()
+            .set("data-id", xml_safe(id))
+            .set("data-kind", node_kind.as_str());
+        if !marks.is_empty() {
+            ng = ng.set("data-mark", mark_attr(&marks));
+        }
         doc = doc.add(
-            Group::new()
-                .set("data-id", xml_safe(id))
-                .set("data-kind", kind)
-                .add(
-                    Rectangle::new()
-                        .set("x", r.left())
-                        .set("y", r.top())
-                        .set("width", r.w)
-                        .set("height", r.h)
-                        .set("rx", 6)
-                        .set("fill", "#f8fafc")
-                        .set("stroke", "#0f172a")
-                        .set("stroke-width", 1.5),
-                )
-                .add(
-                    Text::new(safe_label)
-                        .set("x", r.cx)
-                        .set("y", r.cy + 4.0)
-                        .set("text-anchor", "middle")
-                        .set("font-family", MONO_FONT)
-                        .set("font-size", 12)
-                        .set("fill", "#0f172a"),
-                ),
+            ng.add(rect).add(
+                Text::new(safe_label)
+                    .set("x", r.cx)
+                    .set("y", r.cy + 4.0)
+                    .set("text-anchor", "middle")
+                    .set("font-family", MONO_FONT)
+                    .set("font-size", 12)
+                    .set("fill", "#0f172a"),
+            ),
         );
         boxes.push(LayoutBox {
             id: (*id).to_string(),
-            kind: kind.to_string(),
+            kind: node_kind,
             label: (*label).to_string(),
             rung: None,
             x: r.left(),
             y: r.top(),
             w: r.w,
             h: r.h,
+            marks,
         });
     }
     boxes.extend(label_boxes);
 
-    RenderedPou {
-        svg: doc.to_string(),
+    let svg = doc.to_string();
+    ctx.bytes(svg.len(), "layered graph: svg bytes")?;
+    Ok(RenderedPou {
+        svg,
         layout: RenderLayout {
             pou: title.to_string(),
             width,
@@ -1468,7 +2033,7 @@ pub fn render_layered_graph_labeled(
             boxes,
         },
         canonical_text: format!("{kind}({} nodes, {} edges)", nodes.len(), edges.len()),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1478,13 +2043,43 @@ pub fn render_layered_graph_labeled(
 const TEXT_CARD_MAX_LINES: usize = 60;
 const TEXT_LINE_H: f64 = 18.0;
 
+/// Legacy, infallible text card.
+#[cfg_attr(not(test), allow(dead_code))]
 fn render_text_card(title: &str, text: &str) -> RenderedPou {
-    let all: Vec<String> = text
-        .lines()
-        .map(|l| preserve_spaces(&xml_safe(&expand_tabs(l))))
-        .collect();
-    let hidden = all.len().saturating_sub(TEXT_CARD_MAX_LINES);
-    let mut lines: Vec<String> = all.into_iter().take(TEXT_CARD_MAX_LINES).collect();
+    let mut budget = Ctx::unbounded_budget();
+    let mut ctx = Ctx::legacy(&mut budget);
+    match render_text_card_impl(title, text, &mut ctx) {
+        Ok(out) => out,
+        Err(e) => RenderedPou {
+            svg: String::new(),
+            layout: RenderLayout {
+                pou: title.to_string(),
+                width: 0.0,
+                height: 0.0,
+                boxes: Vec::new(),
+            },
+            canonical_text: format!("render failed: {e}"),
+        },
+    }
+}
+
+fn render_text_card_impl(
+    title: &str,
+    text: &str,
+    ctx: &mut Ctx<'_>,
+) -> Result<RenderedPou, PlcError> {
+    let max_lines = ctx.text_max_lines;
+    let mut all: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for l in text.lines() {
+        ctx.step(1, "text card: line")?;
+        total = total.saturating_add(1);
+        if all.len() < max_lines {
+            all.push(preserve_spaces(&xml_safe(&expand_tabs(l))));
+        }
+    }
+    let hidden = total.saturating_sub(max_lines);
+    let mut lines: Vec<String> = all;
     if hidden > 0 {
         lines.push(format!("... ({hidden} more lines)"));
     }
@@ -1517,29 +2112,54 @@ fn render_text_card(title: &str, text: &str) -> RenderedPou {
                 .set("font-weight", "bold")
                 .set("fill", "#111827"),
         );
+    let mut boxes = Vec::new();
+    let mut body = if ctx.view {
+        let id = ctx.alloc("text")?;
+        boxes.push(LayoutBox {
+            id: id.clone(),
+            kind: "TEXT".into(),
+            label: format!("{total} line(s)"),
+            rung: None,
+            x: 12.0,
+            y: 36.0,
+            w: (width - 24.0).max(1.0),
+            h: (height - 44.0).max(1.0),
+            marks: Vec::new(),
+        });
+        Some(Group::new().set("data-id", id).set("data-kind", "TEXT"))
+    } else {
+        None
+    };
     for (i, line) in lines.into_iter().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        doc = doc.add(
-            Text::new(line)
-                .set("x", 20.0)
-                .set("y", 50.0 + (i as f64) * TEXT_LINE_H)
-                .set("font-family", MONO_FONT)
-                .set("font-size", 12)
-                .set("fill", "#1f2937"),
-        );
+        let t = Text::new(line)
+            .set("x", 20.0)
+            .set("y", 50.0 + (i as f64) * TEXT_LINE_H)
+            .set("font-family", MONO_FONT)
+            .set("font-size", 12)
+            .set("fill", "#1f2937");
+        match body.as_mut() {
+            Some(g) => g.append(t),
+            None => doc = doc.add(t),
+        }
     }
-    RenderedPou {
-        svg: doc.to_string(),
+    if let Some(g) = body {
+        doc = doc.add(g);
+    }
+    let svg = doc.to_string();
+    ctx.bytes(svg.len(), "text card: svg bytes")?;
+    Ok(RenderedPou {
+        svg,
         layout: RenderLayout {
             pou: title.to_string(),
             width,
             height,
-            boxes: Vec::new(),
+            boxes,
         },
         canonical_text: text.to_string(),
-    }
+    })
 }
 
 fn cached_font_resolver() -> &'static usvg::FontdbResolver {
