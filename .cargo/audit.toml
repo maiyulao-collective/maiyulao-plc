@@ -1,0 +1,9 @@
+# Explicit, mitigated waivers matching `deny.toml` [advisories].ignore.
+# Re-review on every dependency bump; remove quick-xml waivers once
+# l5x / plcopen upgrade to quick-xml >= 0.41.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0194", # quick-xml 0.37.5 via l5x/plcopen; mitigated by plc_io::check_xml_tag_limits (<=128 attrs/tag)
+    "RUSTSEC-2026-0195", # quick-xml 0.37.5 via l5x/plcopen; mitigated by plc_io::check_xml_tag_limits (<=32 xmlns/tag)
+    "RUSTSEC-2026-0543", # chrono unmaintained via qa-agent-vm; no fixed upgrade available yet
+]

@@ -62,3 +62,14 @@ allow-git = ["https://github.com/quickagent-lab/quickagent"]
 [advisories]
 version = 2
 yanked = "warn"
+# Explicit, mitigated temporary waivers — re-review on every dependency bump:
+ignore = [
+    # Transitive via l5x 0.6.0 & plcopen 0.3.1 (both pin quick-xml ^0.37).
+    # Mitigated at input boundary by `plc_io::check_xml_tag_limits`
+    # (caps start-tag attributes <= 128 and xmlns declarations <= 32 before
+    # calling plcopen/l5x). Remove once upstream upgrades to quick-xml >= 0.41.
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.37.5 via l5x/plcopen; mitigated by check_xml_tag_limits (<=128 attrs/tag)" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.37.5 via l5x/plcopen; mitigated by check_xml_tag_limits (<=32 xmlns/tag)" },
+    # Transitive via pinned qa-agent-vm (feature `js-vm`, Apache-2.0); no upstream fix available.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained via qa-agent-vm; no fixed upgrade available yet" },
+]

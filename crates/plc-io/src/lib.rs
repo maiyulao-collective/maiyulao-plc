@@ -162,8 +162,133 @@ pub fn parse_project(
     }
 }
 
+const MAX_XML_ATTRS_PER_TAG: usize = 128;
+const MAX_XML_XMLNS_PER_TAG: usize = 32;
+
+/// Input-boundary guard run before `plcopen` / `l5x` (`quick-xml 0.37.5`):
+/// bounds attributes and `xmlns` declarations on every start/empty tag in `O(n)`
+/// time to mitigate `RUSTSEC-2026-0194` (quadratic duplicate-attr check) and
+/// `RUSTSEC-2026-0195` (unbounded `NsReader` namespace allocation).
+pub fn check_xml_tag_limits(xml: &str) -> Result<(), IoError> {
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            let Some(rel) = bytes[i + 4..].windows(3).position(|w| w == b"-->") else {
+                return Err(IoError::Xml("unterminated XML comment".to_string()));
+            };
+            i += 4 + rel + 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            let Some(rel) = bytes[i + 9..].windows(3).position(|w| w == b"]]>") else {
+                return Err(IoError::Xml("unterminated CDATA section".to_string()));
+            };
+            i += 9 + rel + 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            let Some(rel) = bytes[i + 2..].windows(2).position(|w| w == b"?>") else {
+                return Err(IoError::Xml(
+                    "unterminated processing instruction".to_string(),
+                ));
+            };
+            i += 2 + rel + 2;
+            continue;
+        }
+        if bytes[i..].starts_with(b"</") || bytes[i..].starts_with(b"<!") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'>' {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+            continue;
+        }
+        // Start or empty tag: skip tag name, then count attributes outside quotes.
+        i += 1;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let mut attrs = 0usize;
+        let mut xmlns = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'>' {
+                i += 1;
+                break;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                i += 2;
+                break;
+            }
+            let name_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'>'
+                && bytes[i] != b'/'
+            {
+                i += 1;
+            }
+            let attr_name = &bytes[name_start..i];
+            if attr_name.is_empty() {
+                i += 1;
+                continue;
+            }
+            attrs += 1;
+            if attrs > MAX_XML_ATTRS_PER_TAG {
+                return Err(IoError::Xml(format!(
+                    "XML start tag exceeds attribute limit ({MAX_XML_ATTRS_PER_TAG})"
+                )));
+            }
+            if attr_name == b"xmlns" || attr_name.starts_with(b"xmlns:") {
+                xmlns += 1;
+                if xmlns > MAX_XML_XMLNS_PER_TAG {
+                    return Err(IoError::Xml(format!(
+                        "XML start tag exceeds xmlns declaration limit ({MAX_XML_XMLNS_PER_TAG})"
+                    )));
+                }
+            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != q {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Import PLCopen TC6 XML (validates XML safety via `plcopen::security` and parses bodies).
 pub fn import_plcopen_xml(xml: &str, fallback_name: &str) -> Result<Project, IoError> {
+    check_xml_tag_limits(xml)?;
     plcopen::validate_xml(xml, &plcopen::SecurityLimits::default())
         .map_err(|e| IoError::Xml(e.to_string()))?;
     let doc = Document::parse(xml).map_err(|e| IoError::Xml(e.to_string()))?;
@@ -365,6 +490,7 @@ pub fn export_plcopen_xml(project: &Project) -> Result<String, IoError> {
 
 /// Import Rockwell Studio 5000 L5X XML using `l5x::security` + `l5x::rll::parse_rung`.
 pub fn import_l5x_xml(xml: &str, fallback_name: &str) -> Result<Project, IoError> {
+    check_xml_tag_limits(xml)?;
     l5x::validate_xml(xml.as_bytes(), &l5x::SecurityLimits::default())
         .map_err(|e| IoError::Xml(e.to_string()))?;
     let doc = Document::parse(xml).map_err(|e| IoError::Xml(e.to_string()))?;
@@ -1431,5 +1557,25 @@ END_VAR]]></Declaration><Implementation><ST><![CDATA[F_Scale := INT_TO_REAL(nRaw
         } else {
             panic!("expected ladder body");
         }
+    }
+
+    #[test]
+    fn xml_tag_limits_block_attr_and_xmlns_floods() {
+        let ok_xml = r#"<root xmlns="urn:a" a="1>2"><!-- a="b" xmlns:x="y" --><![CDATA[<t x="1" />]]></root>"#;
+        assert!(check_xml_tag_limits(ok_xml).is_ok());
+
+        let mut many_attrs = String::from("<root");
+        for i in 0..=MAX_XML_ATTRS_PER_TAG {
+            many_attrs.push_str(&format!(" a{i}=\"v\""));
+        }
+        many_attrs.push_str("/>");
+        assert!(check_xml_tag_limits(&many_attrs).is_err());
+
+        let mut many_xmlns = String::from("<root");
+        for i in 0..=MAX_XML_XMLNS_PER_TAG {
+            many_xmlns.push_str(&format!(" xmlns:n{i}=\"urn:{i}\""));
+        }
+        many_xmlns.push_str("/>");
+        assert!(check_xml_tag_limits(&many_xmlns).is_err());
     }
 }
