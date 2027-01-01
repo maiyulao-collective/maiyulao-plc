@@ -766,3 +766,477 @@ fn mcp_stdio_lists_all_tools() {
     assert!(status.success(), "MCP server exited with {status:?}");
     reader.join().expect("reader thread");
 }
+
+// ---------------------------------------------------------------------------
+// M12a: Wave 2 options (--dialect / --strict-lossy / --naming-profile /
+// --dt-ms / --fuel-steps), export-smt, verify-ironplc, MCP SemIrCache reuse
+// ---------------------------------------------------------------------------
+
+fn stderr_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn strict_lossy_refuses_lossy_import_with_exit_2() {
+    let lossy = fixture("plcopen_fbd_sfc_edge.xml");
+    let permissive = inspect(&lossy);
+    assert!(
+        permissive["warning_count"].as_u64() >= Some(1),
+        "{permissive:#}"
+    );
+    let ledger = &permissive["ledger"];
+    assert_eq!(
+        ledger["exact_preserved"].as_u64().unwrap_or(0)
+            + ledger["unknown_bagged"].as_u64().unwrap_or(0)
+            + ledger["degraded_or_dropped"].as_u64().unwrap_or(0),
+        ledger["source_items_total"].as_u64().unwrap_or(u64::MAX),
+        "three-bucket conservation: {ledger:#}"
+    );
+    for w in permissive["warnings"].as_array().expect("warnings") {
+        for key in ["code", "severity", "path", "message", "kind", "error_code"] {
+            assert!(w[key].is_string(), "warning field {key} missing: {w:#}");
+        }
+    }
+
+    for args in [
+        vec![
+            OsStr::new("--strict-lossy"),
+            OsStr::new("inspect"),
+            lossy.as_os_str(),
+        ],
+        // Global flag after the subcommand; lint must exit 2 (refused), never 1 (gate).
+        vec![
+            OsStr::new("lint"),
+            lossy.as_os_str(),
+            OsStr::new("--strict-lossy"),
+        ],
+        vec![
+            OsStr::new("export-st"),
+            lossy.as_os_str(),
+            OsStr::new("--strict-lossy"),
+        ],
+    ] {
+        let out = run(&args);
+        assert_code(&out, 2);
+        assert!(
+            stderr_text(&out).contains("LOSSY_REFUSED"),
+            "{}",
+            describe(&out)
+        );
+        assert!(out.stdout.is_empty(), "{}", describe(&out));
+    }
+
+    // A lossless source is unaffected by --strict-lossy.
+    let clean = fixture("motor_seal_in.plc.json");
+    let out = run([
+        OsStr::new("inspect"),
+        clean.as_os_str(),
+        OsStr::new("--strict-lossy"),
+    ]);
+    assert_code(&out, 0);
+    assert_eq!(stdout_json(&out)["warning_count"], 0);
+}
+
+#[test]
+fn dialect_flag_is_explicit_recorded_and_validated() {
+    let l5x = fixture("motor.L5X");
+    assert_eq!(inspect(&l5x)["dialect"], "rockwell_logix");
+
+    let out = run([
+        OsStr::new("inspect"),
+        l5x.as_os_str(),
+        OsStr::new("--dialect"),
+        OsStr::new("siemens_s7"),
+    ]);
+    assert_code(&out, 0);
+    let s7 = stdout_json(&out);
+    assert_eq!(s7["dialect"], "siemens_s7");
+    let divergences = s7["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .filter(|w| w["error_code"] == "DIALECT_SEMANTICS_DIVERGENCE")
+        .count();
+    assert!(
+        divergences >= 1,
+        "cross-dialect override must be recorded: {s7:#}"
+    );
+    assert_ne!(s7["snapshot_id"], inspect(&l5x)["snapshot_id"]);
+
+    // The recorded divergence is a Warning: strict mode refuses it.
+    let out = run([
+        OsStr::new("--dialect"),
+        OsStr::new("s7"),
+        OsStr::new("--strict-lossy"),
+        OsStr::new("inspect"),
+        l5x.as_os_str(),
+    ]);
+    assert_code(&out, 2);
+    assert!(
+        stderr_text(&out).contains("LOSSY_REFUSED"),
+        "{}",
+        describe(&out)
+    );
+
+    // Unknown dialect is an argument error.
+    let out = run([
+        OsStr::new("inspect"),
+        l5x.as_os_str(),
+        OsStr::new("--dialect"),
+        OsStr::new("codesys"),
+    ]);
+    assert_code(&out, 2);
+    assert!(out.stdout.is_empty(), "{}", describe(&out));
+}
+
+#[test]
+fn sim_run_uses_dialect_engine_and_dt_ms() {
+    let input = fixture("motor_seal_in.plc.json");
+    let scenario = fixture("motor_seal_in.scenario.json");
+    let out = run([
+        OsStr::new("sim-run"),
+        input.as_os_str(),
+        OsStr::new("--scenario"),
+        scenario.as_os_str(),
+        OsStr::new("--dialect"),
+        OsStr::new("rockwell_logix"),
+        OsStr::new("--dt-ms"),
+        OsStr::new("20"),
+    ]);
+    assert_code(&out, 0);
+    let report = stdout_json(&out);
+    assert_eq!(report["passed"], true, "{report:#}");
+    assert_eq!(report["dialect"], "rockwell_logix");
+    assert!(report["prescan"].is_object(), "{report:#}");
+    assert_eq!(report["verified_by"], json!(["plc_sim"]));
+    assert_eq!(report["vendor_ide_tested"], false);
+    let traces = report["traces"].as_array().expect("traces");
+    assert_eq!(traces[0]["dt_ms"], 20);
+    assert_eq!(traces[1]["time_ms"], 40);
+
+    for bad in ["0", "86400001", "-5", "fast"] {
+        let out = run([
+            OsStr::new("sim-run"),
+            input.as_os_str(),
+            OsStr::new("--scenario"),
+            scenario.as_os_str(),
+            OsStr::new("--dt-ms"),
+            OsStr::new(bad),
+        ]);
+        assert_code(&out, 2);
+        assert!(out.stdout.is_empty(), "{bad}: {}", describe(&out));
+    }
+}
+
+#[test]
+fn fuel_budget_exhaustion_exits_2() {
+    let out = run([
+        OsStr::new("--fuel-steps"),
+        OsStr::new("3"),
+        OsStr::new("lint"),
+        fixture("motor_seal_in.plc.json").as_os_str(),
+    ]);
+    assert_code(&out, 2);
+    assert!(
+        stderr_text(&out).contains("BUDGET_EXCEEDED"),
+        "{}",
+        describe(&out)
+    );
+    assert!(out.stdout.is_empty(), "{}", describe(&out));
+}
+
+#[test]
+fn lint_naming_profile_is_opt_in() {
+    let input = fixture("motor_seal_in.plc.json");
+    let plc018 = |report: &Value| {
+        report["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .filter(|f| f["rule"] == "PLC018")
+            .count()
+    };
+    let out = run([OsStr::new("lint"), input.as_os_str()]);
+    assert_code(&out, 0);
+    assert_eq!(plc018(&stdout_json(&out)), 0);
+    let out = run([
+        OsStr::new("lint"),
+        input.as_os_str(),
+        OsStr::new("--naming-profile"),
+        OsStr::new("plcopen"),
+    ]);
+    assert_code(&out, 0);
+    assert!(plc018(&stdout_json(&out)) >= 1);
+    let out = run([
+        OsStr::new("lint"),
+        input.as_os_str(),
+        OsStr::new("--naming-profile"),
+        OsStr::new("hungarian"),
+    ]);
+    assert_code(&out, 2);
+}
+
+fn balanced(smt: &str) -> bool {
+    let mut depth: i64 = 0;
+    for line in smt.lines() {
+        let code = line.split(';').next().unwrap_or("");
+        for c in code.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            if depth < 0 {
+                return false;
+            }
+        }
+    }
+    depth == 0
+}
+
+#[test]
+fn export_smt_to_stdout_and_file() {
+    let input = fixture("motor_seal_in.plc.json");
+    let out = run([OsStr::new("export-smt"), input.as_os_str()]);
+    assert_code(&out, 0);
+    let smt = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(smt.contains("(set-logic"), "{smt}");
+    assert!(smt.contains("; dialect: iec_strict"), "{smt}");
+    assert!(smt.contains("(check-sat)"), "{smt}");
+    assert!(balanced(&smt), "{smt}");
+    let report = parse_json(&out.stderr, &out);
+    assert_eq!(report["pou"], "Main");
+    assert_eq!(report["verified_by"], json!([]));
+    assert_eq!(report["vendor_ide_tested"], false);
+
+    // Deterministic across processes.
+    let again = run([OsStr::new("export-smt"), input.as_os_str()]);
+    assert_eq!(again.stdout, out.stdout);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("main.smt2");
+    let out = run([
+        OsStr::new("export-smt"),
+        input.as_os_str(),
+        OsStr::new("--pou"),
+        OsStr::new("Main"),
+        OsStr::new("--dialect"),
+        OsStr::new("siemens_s7"),
+        OsStr::new("-o"),
+        path.as_os_str(),
+    ]);
+    assert_code(&out, 0);
+    let report = stdout_json(&out);
+    assert_eq!(report["output"], path.display().to_string());
+    assert_eq!(report["dialect"], "siemens_s7");
+    let written = fs::read_to_string(&path).expect("read smt2");
+    assert!(written.contains("; dialect: siemens_s7"), "{written}");
+    assert_eq!(report["bytes"].as_u64(), Some(written.len() as u64));
+
+    // Unknown POU and a project without any Ladder POU are argument errors.
+    let out = run([
+        OsStr::new("export-smt"),
+        input.as_os_str(),
+        OsStr::new("--pou"),
+        OsStr::new("Nope"),
+    ]);
+    assert_code(&out, 2);
+    assert!(
+        stderr_text(&out).contains("INVALID_ARGS"),
+        "{}",
+        describe(&out)
+    );
+    let out = run([OsStr::new("export-smt"), fixture("sample.st").as_os_str()]);
+    assert_code(&out, 2);
+    assert!(out.stdout.is_empty(), "{}", describe(&out));
+}
+
+#[test]
+fn verify_ironplc_reports_honestly() {
+    let out = run([
+        OsStr::new("verify-ironplc"),
+        fixture("motor_seal_in.plc.json").as_os_str(),
+    ]);
+    let report = stdout_json(&out);
+    assert_eq!(report["vendor_ide_tested"], false, "{report:#}");
+    let available = report["available"].as_bool().expect("available");
+    match report["passed"].as_bool() {
+        Some(true) => {
+            assert_code(&out, 0);
+            assert_eq!(report["verified_by"], json!(["ironplcc"]));
+        }
+        Some(false) => {
+            assert_code(&out, 1);
+            assert_eq!(report["error_code"], "VERIFY_FAILED");
+        }
+        None => {
+            // Nothing was verified: never claimed as success.
+            assert_code(&out, 2);
+            assert_eq!(report["verified_by"], json!([]));
+            assert_eq!(report["error_code"], "TOOL_UNAVAILABLE");
+            assert_eq!(report["ok"], false);
+            if !available {
+                assert!(report["ironplc"]["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("NOT verified")));
+            }
+        }
+    }
+
+    // export-st --verify-ironplc keeps exit 0 when IronPLC is absent, and reports honestly.
+    let out = run([
+        OsStr::new("export-st"),
+        fixture("motor_seal_in.plc.json").as_os_str(),
+        OsStr::new("--verify-ironplc"),
+    ]);
+    let report = parse_json(&out.stderr, &out);
+    assert_eq!(report["vendor_ide_tested"], false, "{report:#}");
+    if report["ironplc"]["passed"].is_null() {
+        assert_code(&out, 0);
+        assert_eq!(report["verified_by"], json!([]));
+    }
+}
+
+#[test]
+fn mcp_stdio_reuses_semir_cache_across_tool_calls() {
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn maiyulao-plc mcp");
+    let stdout = child.stdout.take().expect("child stdout");
+    let (tx, rx) = mpsc::channel::<Value>();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(msg) = serde_json::from_str::<Value>(&line) {
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let wait_for = |id: u64| -> Value {
+        loop {
+            let msg = rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|e| panic!("no MCP response for id {id}: {e}"));
+            if msg["id"] == id {
+                return msg;
+            }
+        }
+    };
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "maiyulao-plc-e2e", "version": "0.0.0"}}}),
+    );
+    assert!(wait_for(1)["error"].is_null());
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    );
+
+    // New optional parameters are advertised, old ones are still accepted.
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    );
+    let list = wait_for(2);
+    let tools = list["result"]["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), MCP_TOOLS.len());
+    let schema = |name: &str| -> Value {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .map(|t| t["inputSchema"].clone())
+            .unwrap_or(Value::Null)
+    };
+    let lint_props = &schema("plc_lint")["properties"];
+    for key in ["path", "naming_profile", "dialect", "strict_lossy"] {
+        assert!(
+            lint_props[key].is_object(),
+            "plc_lint.{key}: {lint_props:#}"
+        );
+    }
+    assert!(schema("plc_sim_run")["properties"]["dt_ms"].is_object());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = fixture("motor_seal_in.plc.json").display().to_string();
+    let scenario = fixture("motor_seal_in.scenario.json").display().to_string();
+    let calls = [
+        ("plc_inspect", json!({"path": input})),
+        (
+            "plc_lint",
+            json!({"path": input, "naming_profile": "plcopen"}),
+        ),
+        (
+            "plc_render",
+            json!({"input": input, "out_dir": dir.path().display().to_string()}),
+        ),
+        (
+            "plc_sim_run",
+            json!({"input": input, "scenario_path": scenario, "dt_ms": 50}),
+        ),
+        (
+            "plc_inspect",
+            json!({"path": input, "dialect": "rockwell_logix"}),
+        ),
+    ];
+    let mut results = Vec::new();
+    for (i, (name, args)) in calls.iter().enumerate() {
+        let id = 10 + i as u64;
+        send(
+            &mut stdin,
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                   "params": {"name": name, "arguments": args}}),
+        );
+        let resp = wait_for(id);
+        assert!(resp["error"].is_null(), "{name}: {resp:#}");
+        assert_ne!(resp["result"]["isError"], true, "{name}: {resp:#}");
+        let structured = &resp["result"]["structuredContent"];
+        let value = if structured.is_null() {
+            // Non-object results (e.g. the render list) arrive as JSON text content.
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .and_then(|t| serde_json::from_str(t).ok())
+                .unwrap_or(Value::Null)
+        } else {
+            structured.clone()
+        };
+        results.push(value);
+    }
+    let first = &results[0];
+    assert_eq!(first["dialect"], "iec_strict");
+    assert_eq!(results[1]["project"], "motor_seal_in");
+    assert_eq!(results[2][0]["pou"], "Main", "{:#}", results[2]);
+    assert_eq!(results[3]["passed"], true, "{:#}", results[3]);
+    assert_eq!(results[3]["traces"][0]["dt_ms"], 50);
+    assert_eq!(results[4]["dialect"], "rockwell_logix");
+    assert_ne!(results[4]["snapshot_id"], first["snapshot_id"]);
+
+    // Strict mode through MCP is a tool error, not a silent pass.
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {
+            "name": "plc_inspect",
+            "arguments": {"path": fixture("plcopen_fbd_sfc_edge.xml").display().to_string(),
+                          "strict_lossy": true}}}),
+    );
+    let refused = wait_for(99);
+    let text = refused.to_string();
+    assert!(
+        refused["result"]["isError"] == true || !refused["error"].is_null(),
+        "{refused:#}"
+    );
+    assert!(text.contains("LOSSY_REFUSED"), "{refused:#}");
+
+    drop(stdin);
+    let status = child.wait().expect("wait for MCP server");
+    assert!(status.success(), "MCP server exited with {status:?}");
+    reader.join().expect("reader thread");
+}
