@@ -1,0 +1,307 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Boundary cases for PLCopen TC6 XML v2.01 FBD / SFC exchange:
+  * FBD: negated inVariable / input pin / output pin / outVariable,
+    instance blocks, connector + continuation, unconnected outputs and
+    XML-escaped expressions;
+  * SFC: simultaneous divergence + convergence, selection divergence +
+    convergence, jumpStep back edge, qualified (and timed) actions;
+  * interface: every variable section, initial values, documentation.
+-->
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="maiyulao-plc" productName="maiyulao-plc" productVersion="0.1.0" creationDateTime="2027-01-01T00:00:00"/>
+  <contentHeader name="EdgeCases &amp; Friends"/>
+  <types>
+    <dataTypes/>
+    <pous>
+      <pou name="EdgeFBD" pouType="functionBlock">
+        <interface>
+          <inputVars>
+            <variable name="En"><type><BOOL/></type></variable>
+            <variable name="Level">
+              <type><INT/></type>
+              <initialValue><simpleValue value="5"/></initialValue>
+              <documentation><xhtml:p>level &lt;mm&gt; &amp; 'raw'</xhtml:p></documentation>
+            </variable>
+          </inputVars>
+          <outputVars>
+            <variable name="Alarm"><type><BOOL/></type></variable>
+            <variable name="Done"><type><BOOL/></type></variable>
+          </outputVars>
+          <inOutVars>
+            <variable name="Cnt"><type><DINT/></type></variable>
+          </inOutVars>
+          <localVars>
+            <variable name="Delay"><type><derived name="TON"/></type></variable>
+            <variable name="Label">
+              <type><string/></type>
+              <initialValue><simpleValue value="'a&amp;b'"/></initialValue>
+            </variable>
+          </localVars>
+          <tempVars>
+            <variable name="tmp"><type><REAL/></type></variable>
+          </tempVars>
+          <localVars constant="true">
+            <variable name="LIMIT">
+              <type><INT/></type>
+              <initialValue><simpleValue value="100"/></initialValue>
+            </variable>
+          </localVars>
+        </interface>
+        <body>
+          <FBD>
+            <inVariable localId="1" negated="true">
+              <position x="0" y="0"/>
+              <connectionPointOut/>
+              <expression>En</expression>
+            </inVariable>
+            <inVariable localId="2">
+              <position x="0" y="40"/>
+              <connectionPointOut/>
+              <expression>Level</expression>
+            </inVariable>
+            <inVariable localId="3">
+              <position x="0" y="80"/>
+              <connectionPointOut/>
+              <expression>LIMIT</expression>
+            </inVariable>
+            <block localId="4" typeName="GT">
+              <position x="100" y="40"/>
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn><connection refLocalId="2"/></connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2">
+                  <connectionPointIn><connection refLocalId="3"/></connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="OUT"><connectionPointOut/></variable>
+              </outputVariables>
+            </block>
+            <block localId="5" typeName="AND">
+              <position x="200" y="0"/>
+              <inputVariables>
+                <variable formalParameter="IN1">
+                  <connectionPointIn><connection refLocalId="1"/></connectionPointIn>
+                </variable>
+                <variable formalParameter="IN2" negated="true">
+                  <connectionPointIn><connection refLocalId="4" formalParameter="OUT"/></connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="OUT"><connectionPointOut/></variable>
+              </outputVariables>
+            </block>
+            <inVariable localId="6">
+              <position x="200" y="80"/>
+              <connectionPointOut/>
+              <expression>T#2s</expression>
+            </inVariable>
+            <block localId="7" typeName="TON" instanceName="Delay">
+              <position x="300" y="0"/>
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn><connection refLocalId="5" formalParameter="OUT"/></connectionPointIn>
+                </variable>
+                <variable formalParameter="PT">
+                  <connectionPointIn><connection refLocalId="6"/></connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="Q" negated="true"><connectionPointOut/></variable>
+                <variable formalParameter="ET"><connectionPointOut/></variable>
+              </outputVariables>
+            </block>
+            <connector localId="8" name="q_wire">
+              <position x="400" y="0"/>
+              <connectionPointIn><connection refLocalId="7" formalParameter="Q"/></connectionPointIn>
+            </connector>
+            <continuation localId="9" name="q_wire">
+              <position x="0" y="200"/>
+              <connectionPointOut/>
+            </continuation>
+            <outVariable localId="10">
+              <position x="100" y="200"/>
+              <connectionPointIn><connection refLocalId="9"/></connectionPointIn>
+              <expression>Alarm</expression>
+            </outVariable>
+            <outVariable localId="11" negated="true">
+              <position x="500" y="0"/>
+              <connectionPointIn><connection refLocalId="7" formalParameter="Q"/></connectionPointIn>
+              <expression>Done</expression>
+            </outVariable>
+            <inVariable localId="12">
+              <position x="0" y="300"/>
+              <connectionPointOut/>
+              <expression>SEL(Level &lt; LIMIT &amp; En, 0, "x")</expression>
+            </inVariable>
+            <block localId="13" typeName="MOVE">
+              <position x="100" y="300"/>
+              <inputVariables>
+                <variable formalParameter="IN">
+                  <connectionPointIn><connection refLocalId="12"/></connectionPointIn>
+                </variable>
+              </inputVariables>
+              <inOutVariables/>
+              <outputVariables>
+                <variable formalParameter="OUT"><connectionPointOut/></variable>
+              </outputVariables>
+            </block>
+            <outVariable localId="14">
+              <position x="200" y="300"/>
+              <connectionPointIn><connection refLocalId="13" formalParameter="OUT"/></connectionPointIn>
+              <expression>Cnt</expression>
+            </outVariable>
+          </FBD>
+        </body>
+      </pou>
+      <pou name="EdgeSFC" pouType="program">
+        <interface>
+          <localVars>
+            <variable name="Start"><type><BOOL/></type></variable>
+            <variable name="Level"><type><INT/></type></variable>
+          </localVars>
+        </interface>
+        <body>
+          <SFC>
+            <step localId="1" name="Init" initialStep="true">
+              <position x="0" y="0"/>
+              <connectionPointOut formalParameter="sfc"/>
+            </step>
+            <transition localId="2">
+              <position x="0" y="40"/>
+              <connectionPointIn><connection refLocalId="1"/></connectionPointIn>
+              <connectionPointOut/>
+              <condition>
+                <inline name="T_start"><ST><xhtml:p>Start AND Level &lt; 10</xhtml:p></ST></inline>
+              </condition>
+            </transition>
+            <simultaneousDivergence localId="3">
+              <position x="0" y="80"/>
+              <connectionPointIn><connection refLocalId="2"/></connectionPointIn>
+              <connectionPointOut formalParameter=""/>
+              <connectionPointOut formalParameter=""/>
+            </simultaneousDivergence>
+            <step localId="4" name="Fill &amp; Heat">
+              <position x="0" y="120"/>
+              <connectionPointIn><connection refLocalId="3"/></connectionPointIn>
+              <connectionPointOut formalParameter="sfc"/>
+              <connectionPointOutAction formalParameter=""/>
+            </step>
+            <actionBlock localId="5">
+              <position x="100" y="120"/>
+              <connectionPointIn><connection refLocalId="4"/></connectionPointIn>
+              <action localId="0" qualifier="N">
+                <relPosition x="0" y="0"/>
+                <reference name="FillValve"/>
+              </action>
+              <action localId="1" qualifier="L" duration="T#5s">
+                <relPosition x="0" y="20"/>
+                <reference name="Heater"/>
+              </action>
+            </actionBlock>
+            <step localId="6" name="Mix">
+              <position x="200" y="120"/>
+              <connectionPointIn><connection refLocalId="3"/></connectionPointIn>
+              <connectionPointOut formalParameter="sfc"/>
+            </step>
+            <selectionDivergence localId="7">
+              <position x="200" y="160"/>
+              <connectionPointIn><connection refLocalId="6"/></connectionPointIn>
+              <connectionPointOut formalParameter=""/>
+              <connectionPointOut formalParameter=""/>
+            </selectionDivergence>
+            <transition localId="8">
+              <position x="200" y="200"/>
+              <connectionPointIn><connection refLocalId="7"/></connectionPointIn>
+              <connectionPointOut/>
+              <condition>
+                <inline name="T_mixed"><ST><xhtml:p>MixDone</xhtml:p></ST></inline>
+              </condition>
+            </transition>
+            <transition localId="9">
+              <position x="300" y="200"/>
+              <connectionPointIn><connection refLocalId="7"/></connectionPointIn>
+              <connectionPointOut/>
+              <condition>
+                <reference name="AbortMix"/>
+              </condition>
+            </transition>
+            <selectionConvergence localId="10">
+              <position x="200" y="240"/>
+              <connectionPointIn><connection refLocalId="8"/></connectionPointIn>
+              <connectionPointIn><connection refLocalId="9"/></connectionPointIn>
+              <connectionPointOut/>
+            </selectionConvergence>
+            <step localId="11" name="Settle">
+              <position x="200" y="280"/>
+              <connectionPointIn><connection refLocalId="10"/></connectionPointIn>
+              <connectionPointOut formalParameter="sfc"/>
+              <connectionPointOutAction formalParameter=""/>
+            </step>
+            <actionBlock localId="12">
+              <position x="300" y="280"/>
+              <connectionPointIn><connection refLocalId="11"/></connectionPointIn>
+              <action localId="0" qualifier="P1">
+                <relPosition x="0" y="0"/>
+                <reference name="LogSettle"/>
+              </action>
+            </actionBlock>
+            <simultaneousConvergence localId="13">
+              <position x="0" y="320"/>
+              <connectionPointIn><connection refLocalId="4"/></connectionPointIn>
+              <connectionPointIn><connection refLocalId="11"/></connectionPointIn>
+              <connectionPointOut/>
+            </simultaneousConvergence>
+            <transition localId="14">
+              <position x="0" y="360"/>
+              <connectionPointIn><connection refLocalId="13"/></connectionPointIn>
+              <connectionPointOut/>
+              <condition>
+                <inline name="T_join"><ST><xhtml:p>Ack</xhtml:p></ST></inline>
+              </condition>
+            </transition>
+            <step localId="15" name="Done">
+              <position x="0" y="400"/>
+              <connectionPointIn><connection refLocalId="14"/></connectionPointIn>
+              <connectionPointOut formalParameter="sfc"/>
+            </step>
+            <transition localId="16">
+              <position x="0" y="440"/>
+              <connectionPointIn><connection refLocalId="15"/></connectionPointIn>
+              <connectionPointOut/>
+              <condition>
+                <inline name="T_reset"><ST><xhtml:p>Reset</xhtml:p></ST></inline>
+              </condition>
+            </transition>
+            <jumpStep localId="17" targetName="Init">
+              <position x="0" y="480"/>
+              <connectionPointIn><connection refLocalId="16"/></connectionPointIn>
+            </jumpStep>
+          </SFC>
+        </body>
+      </pou>
+    </pous>
+  </types>
+  <instances>
+    <configurations>
+      <configuration name="Cfg">
+        <resource name="Res">
+          <globalVars>
+            <variable name="Ack" address="%IX0.1"><type><BOOL/></type></variable>
+          </globalVars>
+          <globalVars constant="true">
+            <variable name="MAX_LEVEL">
+              <type><INT/></type>
+              <initialValue><simpleValue value="900"/></initialValue>
+            </variable>
+          </globalVars>
+        </resource>
+      </configuration>
+    </configurations>
+  </instances>
+</project>

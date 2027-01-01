@@ -1,0 +1,168 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  TIA Portal Openness (V19) LAD export, FlgNet/v5 networks:
+  1. parallel OR branch through an `O` part plus a DB-qualified operand;
+  2. fan-out of one wire to two coils (SCoil + Coil) behind a slice access;
+  3. normally closed contact into an RCoil;
+  4. TON instance (global IEC timer DB) with PT constant and ET output;
+  5. P-edge contact into CTU (multi-instance), reset driven by a contact.
+-->
+<Document>
+  <Engineering version="V19" />
+  <SW.Blocks.OB ID="0">
+    <AttributeList>
+      <Interface><Sections xmlns="http://www.siemens.com/automation/Openness/SW/Interface/v5">
+  <Section Name="Input">
+    <Member Name="Initial_Call" Datatype="Bool" Accessibility="Public" Informative="true" />
+  </Section>
+  <Section Name="Temp" />
+  <Section Name="Constant" />
+</Sections></Interface>
+      <Name>Main_LAD</Name>
+      <Number>1</Number>
+      <ProgrammingLanguage>LAD</ProgrammingLanguage>
+      <SecondaryType>ProgramCycle</SecondaryType>
+    </AttributeList>
+    <ObjectList>
+      <SW.Blocks.CompileUnit ID="1" CompositionName="CompileUnits">
+        <AttributeList>
+          <NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v5">
+  <Parts>
+    <Access Scope="GlobalVariable" UId="21"><Symbol><Component Name="Start_PB" /></Symbol></Access>
+    <Access Scope="GlobalVariable" UId="22"><Symbol><Component Name="DB_Motor" /><Component Name="Running" /></Symbol></Access>
+    <Access Scope="GlobalVariable" UId="23"><Symbol><Component Name="Stop_PB" /></Symbol></Access>
+    <Access Scope="GlobalVariable" UId="24"><Symbol><Component Name="DB_Motor" /><Component Name="Running" /></Symbol></Access>
+    <Part Name="Contact" UId="25" />
+    <Part Name="Contact" UId="26" />
+    <Part Name="O" UId="27"><TemplateValue Name="Card" Type="Cardinality">2</TemplateValue></Part>
+    <Part Name="Contact" UId="28"><Negated Name="operand" /></Part>
+    <Part Name="Coil" UId="29" />
+  </Parts>
+  <Wires>
+    <Wire UId="30"><Powerrail /><NameCon UId="25" Name="in" /><NameCon UId="26" Name="in" /></Wire>
+    <Wire UId="31"><IdentCon UId="21" /><NameCon UId="25" Name="operand" /></Wire>
+    <Wire UId="32"><NameCon UId="25" Name="out" /><NameCon UId="27" Name="in1" /></Wire>
+    <Wire UId="33"><IdentCon UId="22" /><NameCon UId="26" Name="operand" /></Wire>
+    <Wire UId="34"><NameCon UId="26" Name="out" /><NameCon UId="27" Name="in2" /></Wire>
+    <Wire UId="35"><NameCon UId="27" Name="out" /><NameCon UId="28" Name="in" /></Wire>
+    <Wire UId="36"><IdentCon UId="23" /><NameCon UId="28" Name="operand" /></Wire>
+    <Wire UId="37"><NameCon UId="28" Name="out" /><NameCon UId="29" Name="in" /></Wire>
+    <Wire UId="38"><IdentCon UId="24" /><NameCon UId="29" Name="operand" /></Wire>
+  </Wires>
+</FlgNet></NetworkSource>
+          <ProgrammingLanguage>LAD</ProgrammingLanguage>
+        </AttributeList>
+        <ObjectList>
+          <MultilingualText ID="2" CompositionName="Title"><ObjectList>
+            <MultilingualTextItem ID="3" CompositionName="Items"><AttributeList>
+              <Culture>en-US</Culture><Text>Seal-in</Text>
+            </AttributeList></MultilingualTextItem>
+          </ObjectList></MultilingualText>
+        </ObjectList>
+      </SW.Blocks.CompileUnit>
+      <SW.Blocks.CompileUnit ID="4" CompositionName="CompileUnits">
+        <AttributeList>
+          <NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v5">
+  <Parts>
+    <Access Scope="GlobalVariable" UId="21"><Symbol><Component Name="Status" SliceAccessModifier="x0" /></Symbol></Access>
+    <Access Scope="GlobalVariable" UId="22"><Symbol><Component Name="Latched" /></Symbol></Access>
+    <Access Scope="GlobalVariable" UId="23"><Symbol><Component Name="Motor DB" /><Component Name="Lamp" /></Symbol></Access>
+    <Part Name="Contact" UId="24" />
+    <Part Name="SCoil" UId="25" />
+    <Part Name="Coil" UId="26" />
+  </Parts>
+  <Wires>
+    <Wire UId="27"><Powerrail /><NameCon UId="24" Name="in" /></Wire>
+    <Wire UId="28"><IdentCon UId="21" /><NameCon UId="24" Name="operand" /></Wire>
+    <Wire UId="29"><NameCon UId="24" Name="out" /><NameCon UId="25" Name="in" /><NameCon UId="26" Name="in" /></Wire>
+    <Wire UId="30"><IdentCon UId="22" /><NameCon UId="25" Name="operand" /></Wire>
+    <Wire UId="31"><IdentCon UId="23" /><NameCon UId="26" Name="operand" /></Wire>
+  </Wires>
+</FlgNet></NetworkSource>
+          <ProgrammingLanguage>LAD</ProgrammingLanguage>
+        </AttributeList>
+      </SW.Blocks.CompileUnit>
+      <SW.Blocks.CompileUnit ID="5" CompositionName="CompileUnits">
+        <AttributeList>
+          <NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v5">
+  <Parts>
+    <Access Scope="GlobalVariable" UId="21"><Symbol><Component Name="Reset_PB" /></Symbol></Access>
+    <Access Scope="GlobalVariable" UId="22"><Symbol><Component Name="Latched" /></Symbol></Access>
+    <Part Name="Contact" UId="23"><Negated Name="operand" /></Part>
+    <Part Name="RCoil" UId="24" />
+  </Parts>
+  <Wires>
+    <Wire UId="25"><Powerrail /><NameCon UId="23" Name="in" /></Wire>
+    <Wire UId="26"><IdentCon UId="21" /><NameCon UId="23" Name="operand" /></Wire>
+    <Wire UId="27"><NameCon UId="23" Name="out" /><NameCon UId="24" Name="in" /></Wire>
+    <Wire UId="28"><IdentCon UId="22" /><NameCon UId="24" Name="operand" /></Wire>
+  </Wires>
+</FlgNet></NetworkSource>
+          <ProgrammingLanguage>LAD</ProgrammingLanguage>
+        </AttributeList>
+      </SW.Blocks.CompileUnit>
+      <SW.Blocks.CompileUnit ID="6" CompositionName="CompileUnits">
+        <AttributeList>
+          <NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v5">
+  <Parts>
+    <Access Scope="GlobalVariable" UId="21"><Symbol><Component Name="DB_Motor" /><Component Name="Running" /></Symbol></Access>
+    <Access Scope="LiteralConstant" UId="22"><Constant><ConstantType>Time</ConstantType><ConstantValue>T#5S</ConstantValue></Constant></Access>
+    <Access Scope="GlobalVariable" UId="23"><Symbol><Component Name="Alarm" /></Symbol></Access>
+    <Access Scope="GlobalVariable" UId="24"><Symbol><Component Name="DB_Motor" /><Component Name="Elapsed" /></Symbol></Access>
+    <Part Name="Contact" UId="25" />
+    <Part Name="TON" Version="1.0" UId="26">
+      <Instance Scope="GlobalVariable" UId="27"><Component Name="IEC_Timer_0_DB" /></Instance>
+      <TemplateValue Name="time_type" Type="Type">Time</TemplateValue>
+    </Part>
+    <Part Name="Coil" UId="28" />
+  </Parts>
+  <Wires>
+    <Wire UId="29"><Powerrail /><NameCon UId="25" Name="in" /></Wire>
+    <Wire UId="30"><IdentCon UId="21" /><NameCon UId="25" Name="operand" /></Wire>
+    <Wire UId="31"><NameCon UId="25" Name="out" /><NameCon UId="26" Name="IN" /></Wire>
+    <Wire UId="32"><IdentCon UId="22" /><NameCon UId="26" Name="PT" /></Wire>
+    <Wire UId="33"><NameCon UId="26" Name="Q" /><NameCon UId="28" Name="in" /></Wire>
+    <Wire UId="34"><NameCon UId="26" Name="ET" /><IdentCon UId="24" /></Wire>
+    <Wire UId="35"><IdentCon UId="23" /><NameCon UId="28" Name="operand" /></Wire>
+  </Wires>
+</FlgNet></NetworkSource>
+          <ProgrammingLanguage>LAD</ProgrammingLanguage>
+        </AttributeList>
+      </SW.Blocks.CompileUnit>
+      <SW.Blocks.CompileUnit ID="7" CompositionName="CompileUnits">
+        <AttributeList>
+          <NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v5">
+  <Parts>
+    <Access Scope="GlobalVariable" UId="21"><Symbol><Component Name="Pulse" /></Symbol></Access>
+    <Access Scope="GlobalVariable" UId="22"><Symbol><Component Name="M_Edge" /></Symbol></Access>
+    <Access Scope="GlobalVariable" UId="23"><Symbol><Component Name="Reset_PB" /></Symbol></Access>
+    <Access Scope="LiteralConstant" UId="24"><Constant><ConstantType>Int</ConstantType><ConstantValue>10</ConstantValue></Constant></Access>
+    <Access Scope="GlobalVariable" UId="25"><Symbol><Component Name="Done" /></Symbol></Access>
+    <Access Scope="LocalVariable" UId="26"><Symbol><Component Name="Count" /></Symbol></Access>
+    <Part Name="PContact" UId="27" />
+    <Part Name="Contact" UId="28" />
+    <Part Name="CTU" Version="1.0" UId="29">
+      <Instance Scope="LocalVariable" UId="30"><Component Name="Counter" /></Instance>
+      <TemplateValue Name="value_type" Type="Type">Int</TemplateValue>
+    </Part>
+    <Part Name="Coil" UId="31" />
+  </Parts>
+  <Wires>
+    <Wire UId="32"><Powerrail /><NameCon UId="27" Name="in" /><NameCon UId="28" Name="in" /></Wire>
+    <Wire UId="33"><IdentCon UId="21" /><NameCon UId="27" Name="operand" /></Wire>
+    <Wire UId="34"><IdentCon UId="22" /><NameCon UId="27" Name="bit" /></Wire>
+    <Wire UId="35"><NameCon UId="27" Name="out" /><NameCon UId="29" Name="CU" /></Wire>
+    <Wire UId="36"><IdentCon UId="23" /><NameCon UId="28" Name="operand" /></Wire>
+    <Wire UId="37"><NameCon UId="28" Name="out" /><NameCon UId="29" Name="R" /></Wire>
+    <Wire UId="38"><IdentCon UId="24" /><NameCon UId="29" Name="PV" /></Wire>
+    <Wire UId="39"><NameCon UId="29" Name="Q" /><NameCon UId="31" Name="in" /></Wire>
+    <Wire UId="40"><NameCon UId="29" Name="CV" /><IdentCon UId="26" /></Wire>
+    <Wire UId="41"><IdentCon UId="25" /><NameCon UId="31" Name="operand" /></Wire>
+  </Wires>
+</FlgNet></NetworkSource>
+          <ProgrammingLanguage>LAD</ProgrammingLanguage>
+        </AttributeList>
+      </SW.Blocks.CompileUnit>
+    </ObjectList>
+  </SW.Blocks.OB>
+</Document>
