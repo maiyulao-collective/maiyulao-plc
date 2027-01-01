@@ -665,3 +665,87 @@ fn empty_graphs_export_to_valid_bodies() {
         assert_eq!(back.pous[0].body, body, "{xml}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// L3 semantic round trip (golden spec §8.2): XML → ProjIR → SemIR → XML →
+// ProjIR → SemIR compared through `SemIR::semantic_fingerprint()`.
+// ---------------------------------------------------------------------------
+
+use plc_io::{load_project_ir, LoadOpts, LoadSource};
+use plc_ir::{freeze, DialectProfile, FreezeOpts, FuelBudget, ProjIR, SemIR};
+
+fn load_ir(xml: &str, opts: &LoadOpts) -> ProjIR {
+    match load_project_ir(LoadSource::named(xml.as_bytes(), "rt.xml"), opts) {
+        Ok(ir) => {
+            assert!(ir.ledger.is_conserved(), "ledger: {:?}", ir.ledger);
+            ir
+        }
+        Err(e) => panic!("load_project_ir failed: {e}"),
+    }
+}
+
+fn sem(ir: &ProjIR) -> SemIR {
+    let mut budget = FuelBudget::default();
+    freeze(ir, &FreezeOpts::default(), &mut budget).unwrap_or_else(|e| panic!("freeze: {e}"))
+}
+
+fn export_ir(ir: &ProjIR) -> String {
+    export_plcopen_xml(&ir.to_project()).unwrap_or_else(|e| panic!("export: {e}"))
+}
+
+/// `(fingerprint of the first normalized import, of the re-import, exported XML twice)`.
+fn fingerprint_cycle(xml: &str, opts: &LoadOpts) -> ([u8; 32], [u8; 32], String, String) {
+    let first = load_ir(xml, opts);
+    let xml1 = export_ir(&first);
+    let second = load_ir(&xml1, opts);
+    let xml2 = export_ir(&second);
+    let third = load_ir(&xml2, opts);
+    (
+        sem(&second).semantic_fingerprint(),
+        sem(&third).semantic_fingerprint(),
+        xml1,
+        xml2,
+    )
+}
+
+#[test]
+fn semantic_fingerprint_survives_plcopen_round_trips() {
+    for (label, xml) in [("base", BASE), ("edge", EDGE)] {
+        let opts = LoadOpts::default();
+        let (fp2, fp3, xml1, xml2) = fingerprint_cycle(xml, &opts);
+        assert_eq!(xml1, xml2, "{label}: exporter fixpoint");
+        assert_eq!(fp2, fp3, "{label}: semantic fingerprint drifted");
+        // Legacy structural equivalence still holds for the first hop.
+        let original = load_ir(xml, &opts).to_project();
+        let back = load_ir(&xml1, &opts).to_project();
+        assert_equivalent(&original, &back);
+    }
+}
+
+#[test]
+fn semantic_fingerprint_is_dialect_sensitive_and_deterministic() {
+    let s7 = LoadOpts {
+        dialect: Some(DialectProfile::SiemensS7),
+        ..LoadOpts::default()
+    };
+    let (iec2, iec3, _, _) = fingerprint_cycle(BASE, &LoadOpts::default());
+    let (s72, s73, _, _) = fingerprint_cycle(BASE, &s7);
+    assert_eq!(iec2, iec3);
+    assert_eq!(s72, s73);
+    // The dialect is part of the semantics: the same XML under S7 differs.
+    assert_ne!(iec2, s72);
+    // Two independent loads give the same fingerprint (no HashMap jitter).
+    let a = sem(&load_ir(BASE, &LoadOpts::default())).semantic_fingerprint();
+    let b = sem(&load_ir(BASE, &LoadOpts::default())).semantic_fingerprint();
+    assert_eq!(a, b);
+}
+
+#[test]
+fn semantic_fingerprint_detects_a_real_edit() {
+    let opts = LoadOpts::default();
+    let mut ir = load_ir(BASE, &opts);
+    let before = sem(&ir).semantic_fingerprint();
+    let target = ir.pous[0].name.clone();
+    assert!(ir.edit_pou(&target, |p| p.body = PouBody::Empty));
+    assert_ne!(before, sem(&ir).semantic_fingerprint());
+}
