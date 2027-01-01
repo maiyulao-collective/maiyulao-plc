@@ -1,0 +1,57 @@
+# cargo-deny policy for maiyulao-plc (docs/ARCHITECTURE_SPEC_V1.md §2.3 / D1).
+#
+#   cargo deny check licenses bans sources advisories
+#
+# * Workspace crates are `AGPL-3.0-only` (author keeps dual-licensing rights).
+# * Third-party dependencies may only use MIT / Apache-2.0 / MPL-2.0 /
+#   BSD-2-Clause / BSD-3-Clause / Unicode-3.0 — no third-party GPL / AGPL / LGPL.
+#   SPDX `OR` expressions pass when any alternative is on the allow list.
+
+[graph]
+all-features = true
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "MPL-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+]
+# Narrow, per-crate exceptions for dependencies locked in Cargo.lock whose only
+# license is not on the list above. Each one must be re-justified when bumped;
+# remove an entry as soon as the dependency offers an allowed alternative.
+exceptions = [
+    # Workspace members: AGPL-3.0-only is whitelisted for our own crates ONLY,
+    # never for third-party dependencies.
+    { allow = ["AGPL-3.0-only"], crate = "plc-ir" },
+    { allow = ["AGPL-3.0-only"], crate = "plc-io" },
+    { allow = ["AGPL-3.0-only"], crate = "plc-render" },
+    { allow = ["AGPL-3.0-only"], crate = "plc-lint" },
+    { allow = ["AGPL-3.0-only"], crate = "plc-sim" },
+    { allow = ["AGPL-3.0-only"], crate = "plc-cli" },
+    # Zlib-only (permissive, OSI-approved, no copyleft). Pulled in transitively:
+    # foldhash via hashbrown (petgraph) and read-fonts (usvg), slotmap via fontdb
+    # (usvg -> resvg).
+    { allow = ["Zlib"], crate = "foldhash" },
+    { allow = ["Zlib"], crate = "slotmap" },
+]
+
+[bans]
+multiple-versions = "warn"
+# Workspace-internal `path` dependencies carry no version, which cargo-deny treats
+# as wildcards for publishable crates; tighten to "deny" once the workspace
+# dependencies gain `version = "..."` (root Cargo.toml, outside M10 scope).
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[advisories]
+version = 2
+yanked = "warn"
