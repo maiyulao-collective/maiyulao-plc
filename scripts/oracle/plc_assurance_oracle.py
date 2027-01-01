@@ -46,7 +46,8 @@ def _run(cmd: Sequence[str], *, timeout: int = DEFAULT_TIMEOUT_S, cwd: Optional[
 
 
 def _sanitize_text(text: str, limit: int = 320) -> str:
-    cleaned = re.sub(r"/tmp/[^\s:\"']+", "<tmp>", text or "")
+    cleaned = re.sub(r"\x1b\[[0-9;]*m", "", text or "")
+    cleaned = re.sub(r"/tmp/[^\s:\"']+", "<tmp>", cleaned)
     cleaned = cleaned.replace(str(REPO_ROOT), "<repo>")
     return cleaned.strip()[:limit]
 
@@ -500,16 +501,16 @@ def _diff_cases() -> List[Dict[str, Any]]:
     # Case 1: Start/Stop/Overload seal-in motor (per-scan comparison 1..4).
     seal_in_st = """PROGRAM Main
 VAR
-    Step : INT := 0;
+    CycleIdx : INT := 0;
     Start_PB : BOOL := FALSE;
     Stop_PB : BOOL := FALSE;
     Overload_OK : BOOL := TRUE;
     Motor_Run : BOOL := FALSE;
 END_VAR
-Step := Step + 1;
-Start_PB := (Step = 1) OR (Step = 4);
-Stop_PB := (Step = 3);
-Overload_OK := (Step <> 4);
+CycleIdx := CycleIdx + 1;
+Start_PB := (CycleIdx = 1) OR (CycleIdx = 4);
+Stop_PB := (CycleIdx = 3);
+Overload_OK := (CycleIdx <> 4);
 Motor_Run := (Start_PB OR Motor_Run) AND (NOT Stop_PB) AND Overload_OK;
 END_PROGRAM
 
@@ -528,8 +529,8 @@ VAR
     Q_SR : BOOL := FALSE;
     Q_RS : BOOL := FALSE;
 END_VAR
-SR_Latch(SET1 := TRUE, RESET := TRUE);
-RS_Latch(SET := TRUE, RESET1 := TRUE);
+SR_Latch(S1 := TRUE, R := TRUE);
+RS_Latch(S := TRUE, R1 := TRUE);
 Q_SR := SR_Latch.Q1;
 Q_RS := RS_Latch.Q1;
 END_PROGRAM
@@ -544,15 +545,15 @@ END_CONFIGURATION
     # Case 3: CTU rising-edge sensitivity (CU = [T, T, F, T, F], PV = 2 -> CV = 2, Q = TRUE).
     ctu_st = """PROGRAM Main
 VAR
-    Step : INT := 0;
+    CycleIdx : INT := 0;
     Pulse : BOOL := FALSE;
     Cnt : CTU;
     CV_Out : INT := 0;
     Q_Out : BOOL := FALSE;
 END_VAR
-Step := Step + 1;
-Pulse := (Step = 1) OR (Step = 2) OR (Step = 4);
-Cnt(CU := Pulse, RESET := FALSE, PV := 2);
+CycleIdx := CycleIdx + 1;
+Pulse := (CycleIdx = 1) OR (CycleIdx = 2) OR (CycleIdx = 4);
+Cnt(CU := Pulse, R := FALSE, PV := 2);
 CV_Out := Cnt.CV;
 Q_Out := Cnt.Q;
 END_PROGRAM
@@ -567,13 +568,13 @@ END_CONFIGURATION
     # Case 4: TON with PT = T#0ms boundary.
     ton0_st = """PROGRAM Main
 VAR
-    Step : INT := 0;
+    CycleIdx : INT := 0;
     Enable : BOOL := FALSE;
     T0 : TON;
     Q_Out : BOOL := FALSE;
 END_VAR
-Step := Step + 1;
-Enable := (Step >= 1) AND (Step <= 2);
+CycleIdx := CycleIdx + 1;
+Enable := (CycleIdx >= 1) AND (CycleIdx <= 2);
 T0(IN := Enable, PT := T#0ms);
 Q_Out := T0.Q;
 END_PROGRAM
