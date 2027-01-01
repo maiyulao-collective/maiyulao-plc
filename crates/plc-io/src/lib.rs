@@ -3,6 +3,7 @@
 //! Supported formats:
 //! - Canonical IR JSON (`*.plc.json`, `*.json`)
 //! - PLCopen TC6 XML (`http://www.plcopen.org/xml/tc6...`) — import & export
+//!   (ST / IL / LD element list / FBD / SFC, see the `plcopen_export` module)
 //! - Rockwell Studio 5000 L5X (`<RSLogix5000Content ...>`) — import via `l5x::rll`
 //! - IEC 61131-3 Structured Text (`.st`, `.iec`) — import via `iec61131`
 //! - Beckhoff TwinCAT XML (`.TcPOU`, `.TcGVL`, `.TcDUT`) — import via `roxmltree`
@@ -17,10 +18,12 @@
 //! Lossy mappings record explicit [`ConversionWarning`] entries instead of
 //! silently dropping constructs.
 
+mod plcopen_export;
 mod plcopen_graph;
 pub mod simaticml;
 mod twincat_decl;
 
+pub use plcopen_export::{export_plcopen_xml_with_warnings, TC6_NAMESPACE};
 pub use simaticml::import_simaticml_xml;
 
 use l5x::rll::{parse_rung, Operand, RungElement};
@@ -28,11 +31,8 @@ use plc_ir::{
     CoilKind, ContactKind, ConversionWarning, LdNode, PinBinding, Pou, PouBody, PouKind,
     PouLanguage, Project, Rung, SourceFormat, Tag, VarScope,
 };
-use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
-use quick_xml::Writer;
 use roxmltree::{Document, Node};
 use std::fs;
-use std::io::Cursor;
 use std::path::Path;
 use thiserror::Error;
 
@@ -165,8 +165,13 @@ pub fn import_plcopen_xml(xml: &str, fallback_name: &str) -> Result<Project, IoE
         .descendants()
         .filter(|n| n.tag_name().name() == "globalVars")
     {
+        let scope = if gv.attribute("constant") == Some("true") {
+            VarScope::Constant
+        } else {
+            VarScope::Global
+        };
         for var in gv.children().filter(|n| n.tag_name().name() == "variable") {
-            if let Some(tag) = parse_plcopen_var(var, VarScope::Global) {
+            if let Some(tag) = parse_plcopen_var(var, scope) {
                 project.global_tags.push(tag);
             }
         }
@@ -187,7 +192,9 @@ pub fn import_plcopen_xml(xml: &str, fallback_name: &str) -> Result<Project, IoE
             .find(|n| n.tag_name().name() == "interface")
         {
             for sec in iface.children().filter(|n| n.is_element()) {
+                let constant = sec.attribute("constant") == Some("true");
                 let scope = match sec.tag_name().name() {
+                    "localVars" if constant => VarScope::Constant,
                     "inputVars" => VarScope::Input,
                     "outputVars" => VarScope::Output,
                     "inOutVars" => VarScope::InOut,
@@ -278,22 +285,33 @@ fn parse_plcopen_var(var: Node<'_, '_>, scope: VarScope) -> Option<Tag> {
         .find(|n| n.tag_name().name() == "documentation")
         .map(collect_xml_text)
         .filter(|s| !s.is_empty());
+    let initial_value = var
+        .children()
+        .find(|n| n.tag_name().name() == "initialValue")
+        .and_then(|iv| iv.children().find(|n| n.tag_name().name() == "simpleValue"))
+        .and_then(|sv| sv.attribute("value"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     Some(Tag {
         name,
         data_type,
         scope,
         address,
-        initial_value: None,
+        initial_value,
         comment,
     })
 }
 
 fn extract_plcopen_type(node: Node<'_, '_>) -> Option<String> {
     let inner = node.children().find(|n| n.is_element())?;
-    if inner.tag_name().name() == "derived" {
-        return inner.attribute("name").map(ToOwned::to_owned);
+    match inner.tag_name().name() {
+        "derived" => inner.attribute("name").map(ToOwned::to_owned),
+        // TC6 spells the string types in lower case.
+        "string" => Some("STRING".to_string()),
+        "wstring" => Some("WSTRING".to_string()),
+        other => Some(other.to_string()),
     }
-    Some(inner.tag_name().name().to_string())
 }
 
 fn collect_xml_text(node: Node<'_, '_>) -> String {
@@ -309,293 +327,11 @@ fn collect_xml_text(node: Node<'_, '_>) -> String {
 }
 
 /// Export neutral [`Project`] to PLCopen TC6 v2.01 XML using `quick-xml`.
+///
+/// Lossy mappings are discarded; use [`export_plcopen_xml_with_warnings`] to
+/// receive them as [`ConversionWarning`]s.
 pub fn export_plcopen_xml(project: &Project) -> Result<String, IoError> {
-    let mut writer = Writer::new_with_indent(Cursor::new(Vec::new()), ' ', 2);
-    writer
-        .write_event(Event::Decl(BytesDecl::new("1.0", Some("utf-8"), None)))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-
-    let mut root = BytesStart::new("project");
-    root.push_attribute(("xmlns", "http://www.plcopen.org/xml/tc6_0201"));
-    root.push_attribute(("xmlns:xhtml", "http://www.w3.org/1999/xhtml"));
-    writer
-        .write_event(Event::Start(root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-
-    let mut fh = BytesStart::new("fileHeader");
-    fh.push_attribute(("companyName", "maiyulao-plc"));
-    fh.push_attribute(("productName", "maiyulao-plc"));
-    fh.push_attribute(("productVersion", plc_ir::IR_SCHEMA_VERSION));
-    fh.push_attribute(("creationDateTime", "2026-12-31T00:00:00"));
-    writer
-        .write_event(Event::Empty(fh))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-
-    let mut ch = BytesStart::new("contentHeader");
-    ch.push_attribute(("name", project.name.as_str()));
-    writer
-        .write_event(Event::Empty(ch))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-
-    writer
-        .write_event(Event::Start(BytesStart::new("types")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::Empty(BytesStart::new("dataTypes")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::Start(BytesStart::new("pous")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-
-    for pou in &project.pous {
-        let mut pe = BytesStart::new("pou");
-        pe.push_attribute(("name", pou.name.as_str()));
-        let pt = match pou.kind {
-            PouKind::Program => "program",
-            PouKind::Function => "function",
-            PouKind::FunctionBlock => "functionBlock",
-        };
-        pe.push_attribute(("pouType", pt));
-        writer
-            .write_event(Event::Start(pe))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-
-        writer
-            .write_event(Event::Start(BytesStart::new("interface")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-        write_var_section(&mut writer, "inputVars", &pou.variables, VarScope::Input)?;
-        write_var_section(&mut writer, "outputVars", &pou.variables, VarScope::Output)?;
-        write_var_section(&mut writer, "localVars", &pou.variables, VarScope::Local)?;
-        writer
-            .write_event(Event::End(BytesEnd::new("interface")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-
-        writer
-            .write_event(Event::Start(BytesStart::new("body")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-        match &pou.body {
-            PouBody::StructuredText(src) => {
-                writer
-                    .write_event(Event::Start(BytesStart::new("ST")))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-                writer
-                    .write_event(Event::Start(BytesStart::new("xhtml:p")))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-                writer
-                    .write_event(Event::Text(BytesText::new(src)))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-                writer
-                    .write_event(Event::End(BytesEnd::new("xhtml:p")))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-                writer
-                    .write_event(Event::End(BytesEnd::new("ST")))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-            }
-            PouBody::Ladder(rungs) => {
-                writer
-                    .write_event(Event::Start(BytesStart::new("LD")))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-                let mut next_id: usize = 1;
-                for rung in rungs {
-                    write_ld_node_xml(&mut writer, &rung.root, &mut next_id)?;
-                }
-                writer
-                    .write_event(Event::End(BytesEnd::new("LD")))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-            }
-            _ => {}
-        }
-        writer
-            .write_event(Event::End(BytesEnd::new("body")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-        writer
-            .write_event(Event::End(BytesEnd::new("pou")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-    }
-
-    writer
-        .write_event(Event::End(BytesEnd::new("pous")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("types")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-
-    writer
-        .write_event(Event::Start(BytesStart::new("instances")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::Start(BytesStart::new("configurations")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    if !project.global_tags.is_empty() {
-        writer
-            .write_event(Event::Start(BytesStart::new("globalVars")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-        for tag in &project.global_tags {
-            write_single_var(&mut writer, tag)?;
-        }
-        writer
-            .write_event(Event::End(BytesEnd::new("globalVars")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-    }
-    writer
-        .write_event(Event::End(BytesEnd::new("configurations")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("instances")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("project")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-
-    String::from_utf8(writer.into_inner().into_inner()).map_err(|e| IoError::Xml(e.to_string()))
-}
-
-fn write_var_section(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
-    section: &str,
-    vars: &[Tag],
-    scope: VarScope,
-) -> Result<(), IoError> {
-    let matched: Vec<&Tag> = vars.iter().filter(|v| v.scope == scope).collect();
-    if matched.is_empty() {
-        return Ok(());
-    }
-    writer
-        .write_event(Event::Start(BytesStart::new(section)))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    for tag in matched {
-        write_single_var(writer, tag)?;
-    }
-    writer
-        .write_event(Event::End(BytesEnd::new(section)))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    Ok(())
-}
-
-fn write_single_var(writer: &mut Writer<Cursor<Vec<u8>>>, tag: &Tag) -> Result<(), IoError> {
-    let mut ve = BytesStart::new("variable");
-    ve.push_attribute(("name", tag.name.as_str()));
-    if let Some(addr) = &tag.address {
-        ve.push_attribute(("address", addr.as_str()));
-    }
-    writer
-        .write_event(Event::Start(ve))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::Start(BytesStart::new("type")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    let elem_name = if tag.data_type.eq_ignore_ascii_case("BOOL") {
-        "BOOL"
-    } else if tag.data_type.eq_ignore_ascii_case("INT") {
-        "INT"
-    } else if tag.data_type.eq_ignore_ascii_case("DINT") {
-        "DINT"
-    } else if tag.data_type.eq_ignore_ascii_case("REAL") {
-        "REAL"
-    } else {
-        "derived"
-    };
-    let mut te = BytesStart::new(elem_name);
-    if elem_name == "derived" {
-        te.push_attribute(("name", tag.data_type.as_str()));
-    }
-    writer
-        .write_event(Event::Empty(te))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("type")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("variable")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    Ok(())
-}
-
-fn write_ld_node_xml(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
-    node: &LdNode,
-    next_id: &mut usize,
-) -> Result<(), IoError> {
-    match node {
-        LdNode::Series { items } => {
-            for item in items {
-                write_ld_node_xml(writer, item, next_id)?;
-            }
-        }
-        LdNode::Parallel { branches } => {
-            for br in branches {
-                write_ld_node_xml(writer, br, next_id)?;
-            }
-        }
-        LdNode::Contact {
-            operand,
-            contact_kind,
-            ..
-        } => {
-            let mut ce = BytesStart::new("contact");
-            let id_str = next_id.to_string();
-            *next_id += 1;
-            ce.push_attribute(("localId", id_str.as_str()));
-            if matches!(contact_kind, ContactKind::Negated) {
-                ce.push_attribute(("negated", "true"));
-            }
-            if matches!(contact_kind, ContactKind::RisingEdge) {
-                ce.push_attribute(("edge", "rising"));
-            }
-            if matches!(contact_kind, ContactKind::FallingEdge) {
-                ce.push_attribute(("edge", "falling"));
-            }
-            writer
-                .write_event(Event::Start(ce))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::Start(BytesStart::new("variable")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::Text(BytesText::new(operand)))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("variable")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("contact")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-        }
-        LdNode::Coil {
-            operand, coil_kind, ..
-        } => {
-            let mut qe = BytesStart::new("coil");
-            let id_str = next_id.to_string();
-            *next_id += 1;
-            qe.push_attribute(("localId", id_str.as_str()));
-            if matches!(coil_kind, CoilKind::Negated) {
-                qe.push_attribute(("negated", "true"));
-            }
-            if matches!(coil_kind, CoilKind::Set) {
-                qe.push_attribute(("storage", "set"));
-            }
-            if matches!(coil_kind, CoilKind::Reset) {
-                qe.push_attribute(("storage", "reset"));
-            }
-            writer
-                .write_event(Event::Start(qe))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::Start(BytesStart::new("variable")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::Text(BytesText::new(operand)))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("variable")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("coil")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-        }
-        LdNode::Block { .. } | LdNode::Empty => {}
-    }
-    Ok(())
+    export_plcopen_xml_with_warnings(project).map(|(xml, _)| xml)
 }
 
 /// Import Rockwell Studio 5000 L5X XML using `l5x::security` + `l5x::rll::parse_rung`.
@@ -1183,10 +919,11 @@ mod tests {
         let PouBody::Fbd(graph) = &calc.body else {
             panic!("expected FBD body");
         };
-        assert_eq!(graph.nodes.len(), 7);
-        assert_eq!(graph.edges.len(), 6);
+        // 7 TC6 elements + 1 explicit NOT for the negated GT.OUT pin.
+        assert_eq!(graph.nodes.len(), 8);
+        assert_eq!(graph.edges.len(), 7);
         let count = |kind: FbdNodeKind| graph.nodes.iter().filter(|n| n.kind == kind).count();
-        assert_eq!(count(FbdNodeKind::Block), 2);
+        assert_eq!(count(FbdNodeKind::Block), 3);
         assert_eq!(count(FbdNodeKind::VariableRead), 2);
         assert_eq!(count(FbdNodeKind::Constant), 1);
         assert_eq!(count(FbdNodeKind::VariableWrite), 2);
@@ -1196,7 +933,26 @@ mod tests {
             && e.to_pin.as_deref() == Some("IN1")));
         assert!(calc.collect_callees().contains("ADD"));
         assert!(calc.collect_tag_refs().writes.contains("Sum"));
-        assert!(has_warning(&proj, "PLCOPEN_FBD_NEGATION_DROPPED"));
+        // Negated GT.OUT: GT.OUT -> NOT -> Over, recorded as a lossless info.
+        let not_id = "5~nout:OUT";
+        assert!(graph.nodes.iter().any(|n| n.id == not_id
+            && n.type_name.as_deref() == Some("NOT")
+            && n.kind == FbdNodeKind::Block));
+        assert!(graph.edges.iter().any(|e| e.from_node == "5"
+            && e.from_pin.as_deref() == Some("OUT")
+            && e.to_node == not_id));
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.from_node == not_id && e.to_node == "7"));
+        assert!(!graph
+            .edges
+            .iter()
+            .any(|e| e.from_node == "5" && e.to_node == "7"));
+        assert!(proj.warnings.iter().any(
+            |w| w.code == "PLCOPEN_FBD_NEGATION_AS_NOT" && w.severity == plc_ir::Severity::Info
+        ));
+        assert!(!has_warning(&proj, "PLCOPEN_FBD_NEGATION_DROPPED"));
         assert!(has_warning(&proj, "PLCOPEN_FBD_EXEC_ORDER_DROPPED"));
         assert!(!has_warning(&proj, "PLCOPEN_FBD_PARTIAL"));
     }

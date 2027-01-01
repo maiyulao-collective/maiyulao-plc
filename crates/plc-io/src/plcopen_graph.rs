@@ -103,31 +103,19 @@ fn block_inputs(block: Node<'_, '_>) -> Vec<BlockPin> {
         .collect()
 }
 
-fn negated_outputs(block: Node<'_, '_>) -> Vec<String> {
-    let Some(section) = child_elem(block, "outputVariables") else {
-        return Vec::new();
-    };
-    section
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == "variable")
-        .filter(|v| v.attribute("negated") == Some("true"))
-        .map(|v| v.attribute("formalParameter").unwrap_or("?").to_string())
-        .collect()
-}
-
 /// Path-compressing union-find over dense `usize` slots.
-struct UnionFind {
+pub(crate) struct UnionFind {
     parent: Vec<usize>,
 }
 
 impl UnionFind {
-    fn new(size: usize) -> Self {
+    pub(crate) fn new(size: usize) -> Self {
         Self {
             parent: (0..size).collect(),
         }
     }
 
-    fn find(&mut self, x: usize) -> usize {
+    pub(crate) fn find(&mut self, x: usize) -> usize {
         let mut root = x;
         while self.parent[root] != root {
             root = self.parent[root];
@@ -141,7 +129,7 @@ impl UnionFind {
         root
     }
 
-    fn union(&mut self, a: usize, b: usize) {
+    pub(crate) fn union(&mut self, a: usize, b: usize) {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra != rb {
@@ -171,11 +159,11 @@ struct LdElem {
 }
 
 /// A power-flow element placed between two nets.
-struct LdEdge {
-    from: usize,
-    to: usize,
-    node: LdNode,
-    order: usize,
+pub(crate) struct LdEdge {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) node: LdNode,
+    pub(crate) order: usize,
 }
 
 fn contact_kind_of(el: Node<'_, '_>) -> ContactKind {
@@ -502,7 +490,14 @@ pub(crate) fn import_ld(
         .map(|(number, group)| Rung {
             number,
             comment: None,
-            root: reduce_series_parallel(group, left, right, &path, number, warnings),
+            root: reduce_series_parallel(
+                group,
+                left,
+                right,
+                &format!("{path}#rung{number}"),
+                "PLCOPEN_LD",
+                warnings,
+            ),
             raw_text: None,
         })
         .collect()
@@ -625,12 +620,18 @@ fn has_cycle(edges: &[LdEdge]) -> bool {
         .any(|v| dfs_has_cycle(v, &adj, &mut state))
 }
 
-fn reduce_series_parallel(
+/// Reduce a two-terminal power-flow multigraph (left rail `left` → right rail
+/// `right`) into a series/parallel [`LdNode`] tree.
+///
+/// Irreducible networks (bridges, open wires) and feedback cycles keep every
+/// element in document order and record `<code_prefix>_IRREDUCIBLE` /
+/// `<code_prefix>_CYCLE` at `path`.
+pub(crate) fn reduce_series_parallel(
     mut edges: Vec<LdEdge>,
     left: usize,
     right: usize,
     path: &str,
-    rung: usize,
+    code_prefix: &str,
     warnings: &mut Vec<ConversionWarning>,
 ) -> LdNode {
     edges.sort_by_key(|e| e.order);
@@ -641,16 +642,16 @@ fn reduce_series_parallel(
         }
     }
     let (code, what) = if has_cycle(&edges) {
-        ("PLCOPEN_LD_CYCLE", "contains a feedback cycle")
+        ("CYCLE", "contains a feedback cycle")
     } else {
         (
-            "PLCOPEN_LD_IRREDUCIBLE",
+            "IRREDUCIBLE",
             "is not a series/parallel network between the power rails (bridge or open wire)",
         )
     };
     warnings.push(ConversionWarning::warn(
-        code,
-        format!("{path}#rung{rung}"),
+        format!("{code_prefix}_{code}"),
+        path,
         format!(
             "LD connection graph {what}; {} remaining segment(s) kept in document order as a series",
             edges.len()
@@ -669,7 +670,89 @@ fn reduce_series_parallel(
 // FBD
 // ---------------------------------------------------------------------------
 
+/// Type name of the explicit inverter that stands in for TC6 `negated="true"`.
+pub(crate) const FBD_NOT_TYPE: &str = "NOT";
+
+/// Id of the inverter synthesised for a negated block input pin.
+pub(crate) fn negated_input_id(owner: &str, pin: &str) -> String {
+    format!("{owner}~nin:{pin}")
+}
+
+/// Id of the inverter synthesised for a negated block output pin.
+pub(crate) fn negated_output_id(owner: &str, pin: &str) -> String {
+    format!("{owner}~nout:{pin}")
+}
+
+/// Id of the inverter synthesised for a negated `inVariable` / `outVariable`.
+pub(crate) fn negated_variable_id(owner: &str) -> String {
+    format!("{owner}~nvar")
+}
+
+/// `formalParameter` and `negated` flag of every `outputVariables/variable`.
+fn block_outputs(block: Node<'_, '_>) -> Vec<(String, bool)> {
+    let Some(section) = child_elem(block, "outputVariables") else {
+        return Vec::new();
+    };
+    section
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "variable")
+        .enumerate()
+        .map(|(idx, v)| {
+            (
+                v.attribute("formalParameter")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("OUT{idx}")),
+                v.attribute("negated") == Some("true"),
+            )
+        })
+        .collect()
+}
+
+fn not_node(id: String) -> FbdNode {
+    FbdNode {
+        id,
+        kind: FbdNodeKind::Block,
+        label: FBD_NOT_TYPE.to_string(),
+        type_name: Some(FBD_NOT_TYPE.to_string()),
+    }
+}
+
+fn not_edge(
+    from_node: String,
+    from_pin: Option<String>,
+    to_node: String,
+    to_pin: Option<String>,
+) -> FbdEdge {
+    FbdEdge {
+        from_node,
+        from_pin,
+        to_node,
+        to_pin,
+    }
+}
+
+/// Where readers of one element output are redirected (negated outputs).
+#[derive(Default)]
+struct FbdRedirects {
+    /// `(block id, output pin)` → inverter id.
+    pins: BTreeMap<(String, String), String>,
+    /// Block id → inverter id when the block has exactly one (negated) output,
+    /// for connections that omit `formalParameter`.
+    single_output: BTreeMap<String, String>,
+    /// `inVariable` id → inverter id.
+    variables: BTreeMap<String, String>,
+}
+
 /// Map a TC6 `<FBD>` body onto [`FbdGraph`].
+///
+/// `negated="true"` on block pins, `inVariable` and `outVariable` has no
+/// dedicated IR field; it is lowered losslessly into an explicit `NOT` block
+/// whose id is derived from its owner (see [`negated_input_id`],
+/// [`negated_output_id`], [`negated_variable_id`]) and which is inserted
+/// directly after its owner. The PLCopen exporter folds those inverters back
+/// into `negated` attributes.
 pub(crate) fn import_fbd(
     fbd: Node<'_, '_>,
     pou_name: &str,
@@ -681,6 +764,9 @@ pub(crate) fn import_fbd(
     let mut continuation_of: BTreeMap<String, String> = BTreeMap::new();
     let mut connector_links: BTreeMap<String, Vec<Link>> = BTreeMap::new();
     let mut pending: Vec<(String, Option<String>, Link)> = Vec::new();
+    let mut synthetic: Vec<FbdEdge> = Vec::new();
+    let mut redirects = FbdRedirects::default();
+    let mut negations = 0usize;
     let mut exec_order = false;
 
     for el in fbd.children().filter(|n| n.is_element()) {
@@ -706,47 +792,75 @@ pub(crate) fn import_fbd(
                     ));
                     continue;
                 }
-                if tag != "block" && el.attribute("negated") == Some("true") {
-                    warnings.push(ConversionWarning::warn(
-                        "PLCOPEN_FBD_NEGATION_DROPPED",
-                        path.as_str(),
-                        format!("negation on '{tag}' localId={id} has no IR equivalent"),
-                    ));
-                }
-                match tag {
-                    "block" => {
-                        let type_name = el.attribute("typeName").unwrap_or("BLOCK").trim();
-                        for pin in block_inputs(el) {
-                            if pin.negated {
-                                warnings.push(ConversionWarning::warn(
-                                    "PLCOPEN_FBD_NEGATION_DROPPED",
-                                    path.as_str(),
-                                    format!(
-                                        "negated input pin '{}' on block localId={id} has no IR equivalent",
-                                        pin.pin
-                                    ),
-                                ));
-                            }
-                            for link in pin.links {
-                                pending.push((id.clone(), Some(pin.pin.clone()), link));
-                            }
-                        }
-                        for out in negated_outputs(el) {
+                if tag != "block" {
+                    for attr in ["edge", "storage"] {
+                        if matches!(
+                            el.attribute(attr),
+                            Some(v) if !v.trim().is_empty() && v.trim() != "none"
+                        ) {
                             warnings.push(ConversionWarning::warn(
-                                "PLCOPEN_FBD_NEGATION_DROPPED",
+                                "PLCOPEN_FBD_MODIFIER_DROPPED",
                                 path.as_str(),
                                 format!(
-                                    "negated output pin '{out}' on block localId={id} has no IR equivalent"
+                                    "{attr}=\"{}\" on '{tag}' localId={id} has no FBD IR equivalent",
+                                    el.attribute(attr).unwrap_or_default()
                                 ),
                             ));
                         }
+                    }
+                }
+                let var_negated = tag != "block" && el.attribute("negated") == Some("true");
+                match tag {
+                    "block" => {
+                        let type_name = el.attribute("typeName").unwrap_or("BLOCK").trim();
                         graph.nodes.push(FbdNode {
-                            id,
+                            id: id.clone(),
                             kind: FbdNodeKind::Block,
                             label: non_empty_attr(el, "instanceName")
                                 .unwrap_or_else(|| type_name.to_string()),
                             type_name: Some(type_name.to_string()),
                         });
+                        for pin in block_inputs(el) {
+                            if pin.negated {
+                                let not_id = negated_input_id(&id, &pin.pin);
+                                graph.nodes.push(not_node(not_id.clone()));
+                                known.insert(not_id.clone());
+                                synthetic.push(not_edge(
+                                    not_id.clone(),
+                                    Some("OUT".into()),
+                                    id.clone(),
+                                    Some(pin.pin.clone()),
+                                ));
+                                for link in pin.links {
+                                    pending.push((not_id.clone(), Some("IN".into()), link));
+                                }
+                                negations += 1;
+                            } else {
+                                for link in pin.links {
+                                    pending.push((id.clone(), Some(pin.pin.clone()), link));
+                                }
+                            }
+                        }
+                        let outputs = block_outputs(el);
+                        for (out, negated) in &outputs {
+                            if !*negated {
+                                continue;
+                            }
+                            let not_id = negated_output_id(&id, out);
+                            graph.nodes.push(not_node(not_id.clone()));
+                            known.insert(not_id.clone());
+                            synthetic.push(not_edge(
+                                id.clone(),
+                                Some(out.clone()),
+                                not_id.clone(),
+                                Some("IN".into()),
+                            ));
+                            if outputs.len() == 1 {
+                                redirects.single_output.insert(id.clone(), not_id.clone());
+                            }
+                            redirects.pins.insert((id.clone(), out.clone()), not_id);
+                            negations += 1;
+                        }
                     }
                     "inVariable" => {
                         let expr = element_text(el, "expression");
@@ -756,11 +870,24 @@ pub(crate) fn import_fbd(
                             FbdNodeKind::Constant
                         };
                         graph.nodes.push(FbdNode {
-                            id,
+                            id: id.clone(),
                             kind,
                             label: expr,
                             type_name: None,
                         });
+                        if var_negated {
+                            let not_id = negated_variable_id(&id);
+                            graph.nodes.push(not_node(not_id.clone()));
+                            known.insert(not_id.clone());
+                            synthetic.push(not_edge(
+                                id.clone(),
+                                None,
+                                not_id.clone(),
+                                Some("IN".into()),
+                            ));
+                            redirects.variables.insert(id, not_id);
+                            negations += 1;
+                        }
                     }
                     _ => {
                         if tag == "inOutVariable" {
@@ -772,15 +899,30 @@ pub(crate) fn import_fbd(
                                 ),
                             ));
                         }
-                        for link in direct_links(el) {
-                            pending.push((id.clone(), None, link));
-                        }
                         graph.nodes.push(FbdNode {
-                            id,
+                            id: id.clone(),
                             kind: FbdNodeKind::VariableWrite,
                             label: element_text(el, "expression"),
                             type_name: None,
                         });
+                        let target = if var_negated {
+                            let not_id = negated_variable_id(&id);
+                            graph.nodes.push(not_node(not_id.clone()));
+                            known.insert(not_id.clone());
+                            synthetic.push(not_edge(
+                                not_id.clone(),
+                                Some("OUT".into()),
+                                id.clone(),
+                                None,
+                            ));
+                            negations += 1;
+                            (not_id, Some("IN".to_string()))
+                        } else {
+                            (id.clone(), None)
+                        };
+                        for link in direct_links(el) {
+                            pending.push((target.0.clone(), target.1.clone(), link));
+                        }
                     }
                 }
             }
@@ -809,12 +951,15 @@ pub(crate) fn import_fbd(
 
     for (to_node, to_pin, link) in pending {
         match resolve_fbd_source(&link, &known, &continuation_of, &connector_links) {
-            Some((from_node, from_pin)) => graph.edges.push(FbdEdge {
-                from_node,
-                from_pin,
-                to_node,
-                to_pin,
-            }),
+            Some((from_node, from_pin)) => {
+                let (from_node, from_pin) = redirect_source(&redirects, from_node, from_pin);
+                graph.edges.push(FbdEdge {
+                    from_node,
+                    from_pin,
+                    to_node,
+                    to_pin,
+                });
+            }
             None => warnings.push(ConversionWarning::warn(
                 "PLCOPEN_FBD_DANGLING_REF",
                 path.as_str(),
@@ -825,6 +970,16 @@ pub(crate) fn import_fbd(
             )),
         }
     }
+    graph.edges.extend(synthetic);
+    if negations > 0 {
+        warnings.push(ConversionWarning::info(
+            "PLCOPEN_FBD_NEGATION_AS_NOT",
+            path.as_str(),
+            format!(
+                "{negations} negated connection(s) lowered into explicit NOT block(s); the PLCopen exporter folds them back into negated=\"true\""
+            ),
+        ));
+    }
     if exec_order {
         warnings.push(ConversionWarning::info(
             "PLCOPEN_FBD_EXEC_ORDER_DROPPED",
@@ -833,6 +988,25 @@ pub(crate) fn import_fbd(
         ));
     }
     graph
+}
+
+/// Point readers of a negated output at the inverter that replaces it.
+fn redirect_source(
+    redirects: &FbdRedirects,
+    from_node: String,
+    from_pin: Option<String>,
+) -> (String, Option<String>) {
+    let target = match &from_pin {
+        Some(pin) => redirects.pins.get(&(from_node.clone(), pin.clone())),
+        None => redirects
+            .single_output
+            .get(&from_node)
+            .or_else(|| redirects.variables.get(&from_node)),
+    };
+    match target {
+        Some(not_id) => (not_id.clone(), Some("OUT".to_string())),
+        None => (from_node, from_pin),
+    }
 }
 
 fn resolve_fbd_source(
@@ -1023,6 +1197,7 @@ pub(crate) fn import_sfc(
     };
     let mut transitions: Vec<(String, Node<'_, '_>)> = Vec::new();
     let mut action_blocks: Vec<(String, Node<'_, '_>)> = Vec::new();
+    let mut doc_order: Vec<String> = Vec::new();
 
     for el in sfc.children().filter(|n| n.is_element()) {
         let tag = el.tag_name().name();
@@ -1067,6 +1242,7 @@ pub(crate) fn import_sfc(
             continue;
         }
         idx.links_of.insert(id.clone(), direct_links(el));
+        doc_order.push(id.clone());
         match role {
             SfcRole::Step => {
                 let name = el
@@ -1096,8 +1272,14 @@ pub(crate) fn import_sfc(
         idx.roles.insert(id, role);
     }
 
+    // Walk elements in document order so divergence branches (and therefore
+    // flattened transition targets) keep their source order instead of the
+    // lexical order of their localIds.
     let mut consumers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (id, links) in &idx.links_of {
+    for id in &doc_order {
+        let Some(links) = idx.links_of.get(id) else {
+            continue;
+        };
         for link in links {
             if !idx.roles.contains_key(&link.ref_id) {
                 warnings.push(ConversionWarning::warn(

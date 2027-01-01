@@ -17,8 +17,18 @@
 //!   `LogicalAddress`, comment) and `SW.Tags.PlcUserConstant` entries as
 //!   [`Project::global_tags`].
 //!
-//! LAD / FBD (`FlgNet`) and STL (`StatementList`) networks are **not** lowered:
-//! each one records an explicit [`ConversionWarning`] summarising the parts,
+//! LAD `FlgNet` networks (`FlgNet/v4` and `/v5`) are lowered into
+//! [`PouBody::Ladder`] rungs: `Contact` (normally open / `Negated` closed),
+//! `PContact` / `NContact`, `Coil`, `SCoil` / `RCoil` (set / reset), `O`
+//! junctions and multi-target `NameCon` wires (parallel OR branches), box
+//! instructions such as `TON` / `CTU` with their `Instance`, and block
+//! `Call`s. Operands keep DB qualification (`"DB_Motor"."Running"` →
+//! `DB_Motor.Running`) and slice access (`.%X0`). The resulting two-terminal
+//! power-flow graph is reduced with the same series/parallel reducer as
+//! PLCopen LD; constructs the LD tree cannot hold are reported.
+//!
+//! FBD `FlgNet` and STL (`StatementList`) networks are **not** lowered: each
+//! one records an explicit [`ConversionWarning`] summarising the parts,
 //! operands and wires it contains, so nothing is dropped silently.
 //!
 //! The IR has no dedicated SimaticML [`SourceFormat`] variant yet, so imported
@@ -29,14 +39,16 @@
 //! builds the tree: document size, element count and nesting depth are bounded
 //! by [`SimaticLimits`], and DTDs (entity-expansion attacks) are rejected.
 
+use crate::plcopen_graph::{reduce_series_parallel, LdEdge, UnionFind};
 use crate::IoError;
 use plc_ir::{
-    ConversionWarning, Pou, PouBody, PouKind, PouLanguage, Project, SourceFormat, Tag, VarScope,
+    CoilKind, ContactKind, ConversionWarning, LdNode, PinBinding, Pou, PouBody, PouKind,
+    PouLanguage, Project, Rung, SourceFormat, Tag, VarScope,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use roxmltree::{Document, Node};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Format tag recorded in the `SIMATICML_FORMAT` info warning.
 pub const SIMATICML_FORMAT_TAG: &str = "simaticml_xml";
@@ -251,6 +263,9 @@ fn import_block(block: Node<'_, '_>, kind: PouKind, project: &mut Project) {
 
     let mut scl_parts: Vec<String> = Vec::new();
     let mut unknown_scl: BTreeSet<String> = BTreeSet::new();
+    // Lowered LAD networks, plus the warning to emit if SCL wins the body.
+    let mut rungs: Vec<Rung> = Vec::new();
+    let mut lad_pending: Vec<ConversionWarning> = Vec::new();
     for (index, unit) in block
         .descendants()
         .filter(|n| is(*n, "SW.Blocks.CompileUnit"))
@@ -263,6 +278,11 @@ fn import_block(block: Node<'_, '_>, kind: PouKind, project: &mut Project) {
         let Some(source) = unit.descendants().find(|n| is(*n, "NetworkSource")) else {
             continue;
         };
+        let unit_lang = child(unit, "AttributeList")
+            .and_then(|a| child(a, "ProgrammingLanguage"))
+            .map(|n| text_of(n).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| lang_text.clone());
         for content in source.children().filter(Node::is_element) {
             match content.tag_name().name() {
                 "StructuredText" => {
@@ -273,15 +293,40 @@ fn import_block(block: Node<'_, '_>, kind: PouKind, project: &mut Project) {
                         scl_parts.push(text);
                     }
                 }
-                "FlgNet" => project.warnings.push(ConversionWarning::warn(
-                    "SIMATICML_FLGNET_PARTIAL",
-                    path.as_str(),
-                    format!(
-                        "{label}: {} FlgNet graph with {} is not lowered to IR; only the block interface is imported",
-                        if lang_text.is_empty() { "graphical" } else { lang_text.as_str() },
-                        flgnet_summary(content)
-                    ),
-                )),
+                "FlgNet" => {
+                    let partial = ConversionWarning::warn(
+                        "SIMATICML_FLGNET_PARTIAL",
+                        path.as_str(),
+                        format!(
+                            "{label}: {} FlgNet graph with {} is not lowered to IR; only the block interface is imported",
+                            if unit_lang.is_empty() { "graphical" } else { unit_lang.as_str() },
+                            flgnet_summary(content)
+                        ),
+                    );
+                    if map_language(&unit_lang) != PouLanguage::Ld {
+                        project.warnings.push(partial);
+                        continue;
+                    }
+                    let net_path = format!("{path}#network{}", index + 1);
+                    let title = multilingual_composition(unit, "Title");
+                    match lower_lad_flgnet(
+                        content,
+                        rungs.len(),
+                        title,
+                        &net_path,
+                        &mut project.warnings,
+                    ) {
+                        Some(rung) => {
+                            rungs.push(rung);
+                            lad_pending.push(partial);
+                        }
+                        None => project.warnings.push(ConversionWarning::info(
+                            "SIMATICML_FLGNET_EMPTY",
+                            net_path.as_str(),
+                            format!("{label}: LAD FlgNet has no parts; no rung is created"),
+                        )),
+                    }
+                }
                 "StatementList" => {
                     let statements = content
                         .descendants()
@@ -317,8 +362,23 @@ fn import_block(block: Node<'_, '_>, kind: PouKind, project: &mut Project) {
     }
 
     let (language, body) = if scl_parts.is_empty() {
-        (declared, PouBody::Empty)
+        if rungs.is_empty() {
+            (declared, PouBody::Empty)
+        } else {
+            if declared != PouLanguage::Ld {
+                project.warnings.push(ConversionWarning::info(
+                    "SIMATICML_LANGUAGE_MIXED",
+                    path.as_str(),
+                    format!(
+                        "block is declared as '{lang_text}' but its body is built from LAD networks"
+                    ),
+                ));
+            }
+            (PouLanguage::Ld, PouBody::Ladder(rungs))
+        }
     } else {
+        // SCL becomes the body; LAD networks stay reported, not mixed in.
+        project.warnings.append(&mut lad_pending);
         if declared != PouLanguage::St {
             project.warnings.push(ConversionWarning::info(
                 "SIMATICML_LANGUAGE_MIXED",
@@ -577,9 +637,25 @@ fn render_symbol(symbol: Node<'_, '_>, out: &mut String, unknown: &mut BTreeSet<
 fn render_component(component: Node<'_, '_>, out: &mut String, unknown: &mut BTreeSet<String>) {
     push_identifier(out, component.attribute("Name").unwrap_or(""));
     let elements: Vec<Node<'_, '_>> = component.children().filter(Node::is_element).collect();
-    if elements.is_empty() {
-        return;
+    if !elements.is_empty() {
+        render_component_children(elements, out, unknown);
     }
+    // Bit / byte / word slice access (`"DB".Status.%X0`), V14+ attribute form.
+    if let Some(slice) = component
+        .attribute("SliceAccessModifier")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(".%");
+        out.push_str(&slice.to_ascii_uppercase());
+    }
+}
+
+fn render_component_children(
+    elements: Vec<Node<'_, '_>>,
+    out: &mut String,
+    unknown: &mut BTreeSet<String>,
+) {
     if elements.iter().any(|n| is(*n, "Token")) {
         for e in elements {
             render_scl_element(e, out, unknown);
@@ -647,6 +723,631 @@ fn is_identifier(s: &str) -> bool {
 fn tidy_source(src: &str) -> String {
     let lines: Vec<&str> = src.lines().map(str::trim_end).collect();
     lines.join("\n").trim_matches('\n').to_string()
+}
+
+// ---------------------------------------------------------------------------
+// LAD FlgNet lowering
+// ---------------------------------------------------------------------------
+
+/// Power-flow output pins of LAD boxes, in priority order.
+const BOX_POWER_OUTPUTS: &[&str] = &["eno", "Q", "QU", "Q1", "out", "QD", "ENO"];
+
+/// Power-flow input pins of LAD boxes, in priority order.
+const BOX_POWER_INPUTS: &[&str] = &["en", "IN", "CU", "CD", "S", "S1", "R1", "CLK", "in", "EN"];
+
+/// One endpoint of a FlgNet `<Wire>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WireEnd {
+    Rail,
+    Ident(String),
+    Pin(String, String),
+    Open,
+}
+
+/// Role of a LAD part in the power-flow network.
+#[derive(Debug, Clone)]
+enum LadRole {
+    Contact(ContactKind),
+    Coil(CoilKind),
+    /// `O` junction: every pin sits on one electrical net.
+    Or,
+    /// Box instruction or block call (`TON`, `CTU`, `Call` …).
+    Box {
+        name: String,
+        instance: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct LadPart {
+    uid: String,
+    role: LadRole,
+}
+
+/// Pin-level view of one FlgNet, built from its `<Wires>`.
+#[derive(Default)]
+struct WireIndex {
+    /// `(uid, pin)` → wire (net) indices the pin sits on.
+    pin_nets: BTreeMap<(String, String), Vec<usize>>,
+    /// Wires whose source is the power rail.
+    rail_nets: Vec<usize>,
+    /// `(uid, pin)` fed by an operand → operand text, in wire order.
+    inputs: Vec<((String, String), String)>,
+    /// `(uid, pin)` writing an operand → operand text, in wire order.
+    outputs: Vec<((String, String), String)>,
+    /// Wires whose source is a part pin: wire → `(uid, pin)`.
+    sources: BTreeMap<usize, (String, String)>,
+    /// `(uid, pin)` that are targets of a wire whose source is the rail or a pin.
+    fed_pins: Vec<(usize, String, String)>,
+}
+
+fn wire_end(node: Node<'_, '_>) -> Option<WireEnd> {
+    let uid = || node.attribute("UId").unwrap_or("").trim().to_string();
+    match node.tag_name().name() {
+        "Powerrail" => Some(WireEnd::Rail),
+        "IdentCon" => Some(WireEnd::Ident(uid())),
+        "NameCon" => Some(WireEnd::Pin(
+            uid(),
+            node.attribute("Name").unwrap_or("").trim().to_string(),
+        )),
+        "OpenCon" => Some(WireEnd::Open),
+        _ => None,
+    }
+}
+
+fn index_wires(
+    net: Node<'_, '_>,
+    operands: &BTreeMap<String, String>,
+    path: &str,
+    warnings: &mut Vec<ConversionWarning>,
+) -> (WireIndex, usize) {
+    let mut idx = WireIndex::default();
+    let wires: Vec<Node<'_, '_>> = child(net, "Wires")
+        .map(|w| children(w, "Wire").collect())
+        .unwrap_or_default();
+    let operand = |uid: &str, warnings: &mut Vec<ConversionWarning>| match operands.get(uid) {
+        Some(op) => op.clone(),
+        None => {
+            warnings.push(ConversionWarning::warn(
+                "SIMATICML_LAD_OPERAND_UNRESOLVED",
+                path,
+                format!("IdentCon references UId={uid}, which is not an operand access"),
+            ));
+            format!("?{uid}")
+        }
+    };
+    for (w, wire) in wires.iter().enumerate() {
+        let ends: Vec<WireEnd> = wire
+            .children()
+            .filter(Node::is_element)
+            .filter_map(wire_end)
+            .collect();
+        let Some((source, targets)) = ends.split_first() else {
+            continue;
+        };
+        match source {
+            WireEnd::Rail => idx.rail_nets.push(w),
+            WireEnd::Pin(uid, pin) => {
+                idx.pin_nets
+                    .entry((uid.clone(), pin.clone()))
+                    .or_default()
+                    .push(w);
+                idx.sources.insert(w, (uid.clone(), pin.clone()));
+            }
+            WireEnd::Ident(uid) => {
+                let op = operand(uid, warnings);
+                for t in targets {
+                    if let WireEnd::Pin(tu, tp) = t {
+                        idx.inputs.push(((tu.clone(), tp.clone()), op.clone()));
+                    }
+                }
+                continue;
+            }
+            WireEnd::Open => continue,
+        }
+        for t in targets {
+            match t {
+                WireEnd::Pin(tu, tp) => {
+                    idx.pin_nets
+                        .entry((tu.clone(), tp.clone()))
+                        .or_default()
+                        .push(w);
+                    idx.fed_pins.push((w, tu.clone(), tp.clone()));
+                }
+                WireEnd::Ident(uid) => {
+                    if let WireEnd::Pin(su, sp) = source {
+                        let op = operand(uid, warnings);
+                        idx.outputs.push(((su.clone(), sp.clone()), op));
+                    }
+                }
+                WireEnd::Rail | WireEnd::Open => {}
+            }
+        }
+    }
+    (idx, wires.len())
+}
+
+fn lad_role(part: Node<'_, '_>, path: &str, warnings: &mut Vec<ConversionWarning>) -> LadRole {
+    let uid = part.attribute("UId").unwrap_or("?");
+    if is(part, "Call") {
+        let info = child(part, "CallInfo");
+        let name = info
+            .and_then(|c| c.attribute("Name"))
+            .unwrap_or("CALL")
+            .trim()
+            .to_string();
+        let instance = info
+            .and_then(|c| child(c, "Instance"))
+            .and_then(instance_name);
+        return LadRole::Box { name, instance };
+    }
+    let name = part.attribute("Name").unwrap_or("").trim();
+    let negated: BTreeSet<&str> = children(part, "Negated")
+        .filter_map(|n| n.attribute("Name"))
+        .collect();
+    for pin in &negated {
+        if *pin != "operand" {
+            warnings.push(ConversionWarning::warn(
+                "SIMATICML_LAD_NEGATION_DROPPED",
+                path,
+                format!("negated pin '{pin}' of part {name} (UId={uid}) has no LD IR equivalent"),
+            ));
+        }
+    }
+    let inverted = negated.contains("operand");
+    match name {
+        "Contact" => LadRole::Contact(if inverted {
+            ContactKind::Negated
+        } else {
+            ContactKind::Normal
+        }),
+        "PContact" | "NContact" => {
+            if inverted {
+                warnings.push(ConversionWarning::warn(
+                    "SIMATICML_LAD_NEGATION_DROPPED",
+                    path,
+                    format!("negated edge contact {name} (UId={uid}) lowered without negation"),
+                ));
+            }
+            LadRole::Contact(if name == "PContact" {
+                ContactKind::RisingEdge
+            } else {
+                ContactKind::FallingEdge
+            })
+        }
+        "Coil" => LadRole::Coil(if inverted {
+            CoilKind::Negated
+        } else {
+            CoilKind::Normal
+        }),
+        "SCoil" => LadRole::Coil(CoilKind::Set),
+        "RCoil" => LadRole::Coil(CoilKind::Reset),
+        "PCoil" | "NCoil" => {
+            warnings.push(ConversionWarning::warn(
+                "SIMATICML_LAD_COIL_EDGE_DROPPED",
+                path,
+                format!("edge coil {name} (UId={uid}) lowered as a plain coil"),
+            ));
+            LadRole::Coil(CoilKind::Normal)
+        }
+        "O" => LadRole::Or,
+        _ => LadRole::Box {
+            name: if name.is_empty() {
+                "PART".to_string()
+            } else {
+                name.to_string()
+            },
+            instance: child(part, "Instance").and_then(instance_name),
+        },
+    }
+}
+
+/// `Instance/Component` path of a box or call (`IEC_Timer_0_DB`, `Motor_DB.T1`).
+fn instance_name(instance: Node<'_, '_>) -> Option<String> {
+    let mut out = String::new();
+    for (i, component) in children(instance, "Component").enumerate() {
+        if i > 0 {
+            out.push('.');
+        }
+        render_component(component, &mut out, &mut BTreeSet::new());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn pick<'p>(candidates: &'p [String], priority: &[&str]) -> Option<&'p String> {
+    priority
+        .iter()
+        .find_map(|p| candidates.iter().find(|c| c.as_str() == *p))
+        .or_else(|| candidates.first())
+}
+
+/// Lower one LAD `FlgNet` into a rung tree; `None` when it has no parts.
+#[allow(clippy::too_many_lines)]
+fn lower_lad_flgnet(
+    net: Node<'_, '_>,
+    number: usize,
+    comment: Option<String>,
+    path: &str,
+    warnings: &mut Vec<ConversionWarning>,
+) -> Option<Rung> {
+    let mut operands: BTreeMap<String, String> = BTreeMap::new();
+    let mut parts: Vec<LadPart> = Vec::new();
+    for p in child(net, "Parts")?.children().filter(Node::is_element) {
+        let uid = p.attribute("UId").unwrap_or("").trim().to_string();
+        match p.tag_name().name() {
+            "Access" => {
+                let mut text = String::new();
+                let mut unknown = BTreeSet::new();
+                render_access(p, &mut text, &mut unknown);
+                if text.is_empty() || !unknown.is_empty() {
+                    warnings.push(ConversionWarning::warn(
+                        "SIMATICML_LAD_OPERAND_UNRESOLVED",
+                        path,
+                        format!(
+                            "operand access UId={uid} (Scope={}) could not be fully rendered",
+                            p.attribute("Scope").unwrap_or("?")
+                        ),
+                    ));
+                }
+                if text.is_empty() {
+                    text = format!("?{uid}");
+                }
+                operands.insert(uid, text);
+            }
+            "Part" | "Call" => parts.push(LadPart {
+                uid,
+                role: lad_role(p, path, warnings),
+            }),
+            other => warnings.push(ConversionWarning::warn(
+                "SIMATICML_LAD_PART_SKIPPED",
+                path,
+                format!("FlgNet part <{other}> (UId={uid}) is not lowered"),
+            )),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let (idx, wire_count) = index_wires(net, &operands, path, warnings);
+    let role_of: BTreeMap<&str, &LadRole> =
+        parts.iter().map(|p| (p.uid.as_str(), &p.role)).collect();
+
+    // Is `(uid, pin)` a power-flow output?
+    let is_power_out = |uid: &str, pin: &str| match role_of.get(uid) {
+        Some(LadRole::Contact(_) | LadRole::Coil(_) | LadRole::Or) => pin == "out",
+        Some(LadRole::Box { .. }) => BOX_POWER_OUTPUTS.contains(&pin),
+        None => false,
+    };
+    // Wires that carry power: fed by the rail or by a power-flow output.
+    let power_wire = |w: usize| {
+        idx.rail_nets.contains(&w) || idx.sources.get(&w).is_some_and(|(u, p)| is_power_out(u, p))
+    };
+
+    let left = wire_count;
+    let right = wire_count + 1;
+    let mut uf = UnionFind::new(wire_count + 2);
+    for &w in &idx.rail_nets {
+        uf.union(w, left);
+    }
+    for part in &parts {
+        if matches!(part.role, LadRole::Or) {
+            let nets: Vec<usize> = idx
+                .pin_nets
+                .iter()
+                .filter(|((u, _), _)| *u == part.uid)
+                .flat_map(|(_, ws)| ws.iter().copied())
+                .collect();
+            for pair in nets.windows(2) {
+                uf.union(pair[0], pair[1]);
+            }
+        }
+    }
+    for (w, (u, p)) in &idx.sources {
+        if !power_wire(*w) && idx.fed_pins.iter().any(|(fw, _, _)| fw == w) {
+            warnings.push(ConversionWarning::warn(
+                "SIMATICML_LAD_DATA_WIRE_DROPPED",
+                path,
+                format!(
+                    "box-to-box data wire from pin '{p}' of UId={u} has no LD IR equivalent; dropped"
+                ),
+            ));
+        }
+    }
+
+    let net_of = |uid: &str, pin: &str| -> Option<usize> {
+        idx.pin_nets
+            .get(&(uid.to_string(), pin.to_string()))
+            .and_then(|ws| ws.iter().copied().find(|w| power_wire(*w)))
+    };
+
+    // Power inputs of boxes: primary feeds the tree, secondary become bindings.
+    let mut box_power_in: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
+    for part in &parts {
+        if let LadRole::Box { .. } = part.role {
+            let mut fed: Vec<String> = Vec::new();
+            for (w, u, p) in &idx.fed_pins {
+                if *u == part.uid && power_wire(*w) && !fed.contains(p) {
+                    fed.push(p.clone());
+                }
+            }
+            let primary = pick(&fed, BOX_POWER_INPUTS).cloned();
+            let secondary = fed
+                .into_iter()
+                .filter(|p| Some(p) != primary.as_ref())
+                .collect();
+            box_power_in.insert(part.uid.clone(), (primary, secondary));
+        }
+    }
+
+    let power_in_pin = |part: &LadPart| -> Option<String> {
+        match &part.role {
+            LadRole::Contact(_) | LadRole::Coil(_) => Some("in".to_string()),
+            LadRole::Box { .. } => box_power_in.get(&part.uid).and_then(|(p, _)| p.clone()),
+            LadRole::Or => None,
+        }
+    };
+    let power_out_pins = |part: &LadPart| -> Vec<String> {
+        let mut pins: Vec<String> = Vec::new();
+        for (w, (u, p)) in &idx.sources {
+            if *u == part.uid && power_wire(*w) && !pins.contains(p) {
+                pins.push(p.clone());
+            }
+        }
+        pins
+    };
+
+    // Net consumption by primary power inputs (and secondary ones, resolved below).
+    let mut consumers: BTreeMap<usize, Vec<(String, String)>> = BTreeMap::new();
+    for part in &parts {
+        if let Some(pin) = power_in_pin(part) {
+            if let Some(n) = net_of(&part.uid, &pin) {
+                consumers
+                    .entry(uf.find(n))
+                    .or_default()
+                    .push((part.uid.clone(), pin));
+            }
+        }
+        if let Some((_, secondary)) = box_power_in.get(&part.uid) {
+            for pin in secondary {
+                if let Some(n) = net_of(&part.uid, pin) {
+                    consumers
+                        .entry(uf.find(n))
+                        .or_default()
+                        .push((part.uid.clone(), pin.clone()));
+                }
+            }
+        }
+    }
+
+    // Operand bindings per part.
+    let bindings = |list: &[((String, String), String)], uid: &str| -> Vec<PinBinding> {
+        list.iter()
+            .filter(|((u, _), _)| u == uid)
+            .map(|((_, p), op)| PinBinding {
+                pin: p.clone(),
+                operand: op.clone(),
+            })
+            .collect()
+    };
+
+    // Secondary power inputs driven by a single rail-side contact become
+    // `pin := operand` bindings (`NOT operand` for a normally closed contact).
+    let mut absorbed: BTreeSet<String> = BTreeSet::new();
+    let mut extra_inputs: BTreeMap<String, Vec<PinBinding>> = BTreeMap::new();
+    let left_root = uf.find(left);
+    for part in &parts {
+        let Some((_, secondary)) = box_power_in.get(&part.uid) else {
+            continue;
+        };
+        for pin in secondary {
+            let Some(net) = net_of(&part.uid, pin).map(|n| uf.find(n)) else {
+                continue;
+            };
+            let producers: Vec<&LadPart> = parts
+                .iter()
+                .filter(|q| {
+                    power_out_pins(q)
+                        .iter()
+                        .any(|op| net_of(&q.uid, op).map(|n| uf.find(n)) == Some(net))
+                })
+                .collect();
+            let simple = match producers.as_slice() {
+                [q] => match &q.role {
+                    LadRole::Contact(kind @ (ContactKind::Normal | ContactKind::Negated)) => {
+                        let fed_by_rail =
+                            net_of(&q.uid, "in").map(|n| uf.find(n)) == Some(left_root);
+                        let sole_consumer = consumers.get(&net).is_some_and(|c| c.len() == 1);
+                        let operand = bindings(&idx.inputs, &q.uid)
+                            .into_iter()
+                            .find(|b| b.pin == "operand")
+                            .map(|b| b.operand);
+                        match (fed_by_rail && sole_consumer, operand) {
+                            (true, Some(op)) => Some((
+                                q.uid.clone(),
+                                if *kind == ContactKind::Negated {
+                                    format!("NOT {op}")
+                                } else {
+                                    op
+                                },
+                            )),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            match simple {
+                Some((contact_uid, operand)) => {
+                    absorbed.insert(contact_uid);
+                    extra_inputs
+                        .entry(part.uid.clone())
+                        .or_default()
+                        .push(PinBinding {
+                            pin: pin.clone(),
+                            operand,
+                        });
+                    warnings.push(ConversionWarning::info(
+                        "SIMATICML_LAD_SECONDARY_POWER_AS_BINDING",
+                        path,
+                        format!(
+                            "power input '{pin}' of UId={} is driven by a single contact and lowered as a pin binding",
+                            part.uid
+                        ),
+                    ));
+                }
+                None => {
+                    warnings.push(ConversionWarning::warn(
+                        "SIMATICML_LAD_SECONDARY_POWER_DROPPED",
+                        path,
+                        format!(
+                            "power input '{pin}' of UId={} is driven by a network the LD tree cannot nest; its logic ends at the right rail",
+                            part.uid
+                        ),
+                    ));
+                    if let Some(c) = consumers.get_mut(&net) {
+                        c.retain(|(u, p)| !(u == &part.uid && p == pin));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut edges: Vec<LdEdge> = Vec::new();
+    for (order, part) in parts.iter().enumerate() {
+        if absorbed.contains(&part.uid) || matches!(part.role, LadRole::Or) {
+            continue;
+        }
+        let from = match power_in_pin(part).and_then(|p| net_of(&part.uid, &p)) {
+            Some(n) => uf.find(n),
+            None => {
+                warnings.push(ConversionWarning::warn(
+                    "SIMATICML_LAD_DANGLING",
+                    path,
+                    format!(
+                        "part UId={} has no incoming power connection; attached to the left power rail",
+                        part.uid
+                    ),
+                ));
+                left_root
+            }
+        };
+        let outs = power_out_pins(part);
+        let primary_out = match &part.role {
+            LadRole::Box { .. } => pick(&outs, BOX_POWER_OUTPUTS).cloned(),
+            _ => outs.iter().find(|p| p.as_str() == "out").cloned(),
+        };
+        for extra in outs.iter().filter(|p| Some(*p) != primary_out.as_ref()) {
+            warnings.push(ConversionWarning::warn(
+                "SIMATICML_LAD_SECONDARY_POWER_OUTPUT",
+                path,
+                format!(
+                    "power output '{extra}' of UId={} is merged with its main output; the LD tree has one output per element",
+                    part.uid
+                ),
+            ));
+            if let (Some(a), Some(b)) = (
+                net_of(&part.uid, extra),
+                primary_out.as_deref().and_then(|p| net_of(&part.uid, p)),
+            ) {
+                uf.union(a, b);
+            }
+        }
+        let to = primary_out
+            .as_deref()
+            .and_then(|p| net_of(&part.uid, p))
+            .map(|n| uf.find(n))
+            .filter(|n| consumers.get(n).is_some_and(|c| !c.is_empty()));
+        let to = match to {
+            Some(n) => n,
+            None => {
+                if matches!(part.role, LadRole::Contact(_)) {
+                    warnings.push(ConversionWarning::warn(
+                        "SIMATICML_LAD_DANGLING",
+                        path,
+                        format!(
+                            "output of contact UId={} is not connected; attached to the right power rail",
+                            part.uid
+                        ),
+                    ));
+                }
+                right
+            }
+        };
+        let id = part.uid.clone();
+        let operand = |warnings: &mut Vec<ConversionWarning>| {
+            let op = bindings(&idx.inputs, &part.uid)
+                .into_iter()
+                .find(|b| b.pin == "operand")
+                .map(|b| b.operand);
+            op.unwrap_or_else(|| {
+                warnings.push(ConversionWarning::warn(
+                    "SIMATICML_LAD_OPERAND_MISSING",
+                    path,
+                    format!("part UId={} has no operand wired; written as '?'", part.uid),
+                ));
+                "?".to_string()
+            })
+        };
+        let node = match &part.role {
+            LadRole::Contact(kind) => {
+                for b in bindings(&idx.inputs, &part.uid) {
+                    if b.pin != "operand" {
+                        warnings.push(ConversionWarning::warn(
+                            "SIMATICML_LAD_EDGE_MEMORY_DROPPED",
+                            path,
+                            format!(
+                                "pin '{}' := {} of contact UId={} (edge memory) has no LD IR equivalent",
+                                b.pin, b.operand, part.uid
+                            ),
+                        ));
+                    }
+                }
+                LdNode::Contact {
+                    id,
+                    operand: operand(warnings),
+                    contact_kind: *kind,
+                }
+            }
+            LadRole::Coil(kind) => LdNode::Coil {
+                id,
+                operand: operand(warnings),
+                coil_kind: *kind,
+            },
+            LadRole::Box { name, instance } => {
+                let mut inputs = bindings(&idx.inputs, &part.uid);
+                inputs.extend(extra_inputs.remove(&part.uid).unwrap_or_default());
+                LdNode::Block {
+                    id,
+                    name: name.clone(),
+                    instance: instance.clone(),
+                    inputs,
+                    outputs: bindings(&idx.outputs, &part.uid),
+                }
+            }
+            LadRole::Or => continue,
+        };
+        edges.push(LdEdge {
+            from,
+            to,
+            node,
+            order,
+        });
+    }
+    // Later unions (merged secondary outputs) may have moved net roots.
+    for e in &mut edges {
+        e.from = uf.find(e.from);
+        if e.to != right {
+            e.to = uf.find(e.to);
+        }
+    }
+    let left_root = uf.find(left);
+    Some(Rung {
+        number,
+        comment,
+        root: reduce_series_parallel(edges, left_root, right, path, "SIMATICML_LAD", warnings),
+        raw_text: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -974,27 +1675,243 @@ mod tests {
         assert_eq!(tag("MAX_SPEED").address, None);
     }
 
+    const LAD_V5: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/simatic_lad_v5.xml"
+    ));
+
+    fn rungs(pou: &Pou) -> Vec<String> {
+        match &pou.body {
+            PouBody::Ladder(rungs) => rungs.iter().map(Rung::to_canonical_text).collect(),
+            other => panic!("expected ladder body, got {other:?}"),
+        }
+    }
+
+    /// One OB whose compile units hold the given `(language, network source)`.
+    fn block_doc(block_lang: &str, units: &[(&str, &str)]) -> String {
+        let units: String = units
+            .iter()
+            .enumerate()
+            .map(|(i, (lang, src))| {
+                format!(
+                    r#"<SW.Blocks.CompileUnit ID="{id}" CompositionName="CompileUnits"><AttributeList>
+<NetworkSource>{src}</NetworkSource><ProgrammingLanguage>{lang}</ProgrammingLanguage>
+</AttributeList></SW.Blocks.CompileUnit>"#,
+                    id = i + 10
+                )
+            })
+            .collect();
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<Document><SW.Blocks.OB ID="0"><AttributeList><Name>Net</Name>
+<ProgrammingLanguage>{block_lang}</ProgrammingLanguage></AttributeList>
+<ObjectList>{units}</ObjectList></SW.Blocks.OB></Document>"#
+        )
+    }
+
+    fn flgnet(parts: &str, wires: &str) -> String {
+        format!(
+            r#"<FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v5"><Parts>{parts}</Parts><Wires>{wires}</Wires></FlgNet>"#
+        )
+    }
+
+    fn access(uid: u32, name: &str) -> String {
+        format!(
+            r#"<Access Scope="GlobalVariable" UId="{uid}"><Symbol><Component Name="{name}" /></Symbol></Access>"#
+        )
+    }
+
+    fn wire(uid: u32, ends: &str) -> String {
+        format!(r#"<Wire UId="{uid}">{ends}</Wire>"#)
+    }
+
     #[test]
-    fn lad_flgnet_is_reported_explicitly() {
+    fn lad_flgnet_v4_network_is_lowered_to_a_rung() {
         let proj = import_simaticml_xml(FIXTURE, "sample_simatic").expect("import fixture");
         let ob = pou(&proj, "Main");
         assert_eq!(ob.kind, PouKind::Program);
         assert_eq!(ob.language, PouLanguage::Ld);
-        assert_eq!(ob.body, PouBody::Empty);
         assert_eq!(var(ob, "Initial_Call").scope, VarScope::Input);
+        // Two rail-fed paths: the seal-in contact/coil and the EN of the FC call.
+        assert_eq!(
+            rungs(ob),
+            vec!["[XIC(Start_PB) OTE(Motor_Out) , Motor_FC()]".to_string()]
+        );
+        let PouBody::Ladder(list) = &ob.body else {
+            unreachable!()
+        };
+        assert_eq!(list[0].comment.as_deref(), Some("Motor seal-in"));
+        assert!(!has_warning(&proj, "SIMATICML_FLGNET_PARTIAL"));
+        assert!(!proj
+            .warnings
+            .iter()
+            .any(|w| w.code.starts_with("SIMATICML_LAD_")));
+    }
+
+    #[test]
+    fn lad_flgnet_v5_fixture_covers_coils_or_branches_db_slices_and_instances() {
+        let proj = import_simaticml_xml(LAD_V5, "lad_v5").expect("import v5 fixture");
+        let ob = pou(&proj, "Main_LAD");
+        assert_eq!(ob.language, PouLanguage::Ld);
+        assert_eq!(
+            rungs(ob),
+            vec![
+                // `O` part joins two parallel contacts; DB-qualified operand.
+                "[XIC(Start_PB) , XIC(DB_Motor.Running)] XIO(Stop_PB) OTE(DB_Motor.Running)",
+                // One wire fans out to SCoil + Coil; bit slice; quoted DB name.
+                "XIC(Status.%X0) [OTL(Latched) , OTE(\"Motor DB\".Lamp)]",
+                "XIO(Reset_PB) OTU(Latched)",
+                // TON with a global instance DB, PT constant and ET output.
+                "XIC(DB_Motor.Running) TON(IEC_Timer_0_DB, PT:=T#5S, ET=>DB_Motor.Elapsed) OTE(Alarm)",
+                // CTU multi-instance; R driven by a rail-side contact becomes a binding.
+                "XICP(Pulse) CTU(Counter, PV:=10, R:=Reset_PB, CV=>Count) OTE(Done)",
+            ]
+        );
+        let PouBody::Ladder(list) = &ob.body else {
+            unreachable!()
+        };
+        assert_eq!(list[0].comment.as_deref(), Some("Seal-in"));
+        let refs = ob.collect_tag_refs();
+        assert!(refs.writes.contains("DB_Motor"));
+        assert!(refs.reads.contains("Status"));
+        assert!(ob.collect_callees().contains("CTU"));
+        assert!(has_warning(
+            &proj,
+            "SIMATICML_LAD_SECONDARY_POWER_AS_BINDING"
+        ));
+        assert!(has_warning(&proj, "SIMATICML_LAD_EDGE_MEMORY_DROPPED"));
+        assert!(!has_warning(&proj, "SIMATICML_LAD_DATA_WIRE_DROPPED"));
+        assert!(!has_warning(&proj, "SIMATICML_LAD_IRREDUCIBLE"));
+        assert!(!has_warning(&proj, "SIMATICML_FLGNET_PARTIAL"));
+        let edge = proj
+            .warnings
+            .iter()
+            .find(|w| w.code == "SIMATICML_LAD_EDGE_MEMORY_DROPPED")
+            .expect("edge memory warning");
+        assert_eq!(edge.path, "block:Main_LAD#network5");
+        assert!(edge.message.contains("M_Edge"));
+    }
+
+    #[test]
+    fn lad_lossy_constructs_are_reported() {
+        // R of the CTU is fed by two contacts in series: not a single binding.
+        let counter = flgnet(
+            &[
+                access(1, "Up"),
+                access(2, "A"),
+                access(3, "B"),
+                access(4, "Q"),
+                r#"<Part Name="Contact" UId="10" /><Part Name="Contact" UId="11" /><Part Name="Contact" UId="12" />"#.to_string(),
+                r#"<Part Name="CTU" UId="13"><Instance Scope="LocalVariable"><Component Name="C1" /></Instance></Part>"#.to_string(),
+                r#"<Part Name="PCoil" UId="14" />"#.to_string(),
+            ]
+            .concat(),
+            &[
+                wire(20, r#"<Powerrail /><NameCon UId="10" Name="in" /><NameCon UId="11" Name="in" />"#),
+                wire(21, r#"<IdentCon UId="1" /><NameCon UId="10" Name="operand" />"#),
+                wire(22, r#"<IdentCon UId="2" /><NameCon UId="11" Name="operand" />"#),
+                wire(23, r#"<IdentCon UId="3" /><NameCon UId="12" Name="operand" />"#),
+                wire(24, r#"<NameCon UId="10" Name="out" /><NameCon UId="13" Name="CU" />"#),
+                wire(25, r#"<NameCon UId="11" Name="out" /><NameCon UId="12" Name="in" />"#),
+                wire(26, r#"<NameCon UId="12" Name="out" /><NameCon UId="13" Name="R" />"#),
+                wire(27, r#"<NameCon UId="13" Name="Q" /><NameCon UId="14" Name="in" />"#),
+                wire(28, r#"<IdentCon UId="4" /><NameCon UId="14" Name="operand" />"#),
+                wire(29, r#"<IdentCon UId="99" /><NameCon UId="13" Name="PV" />"#),
+            ]
+            .concat(),
+        );
+        // A box-to-box data wire and a contact whose output is open.
+        let data = flgnet(
+            &[
+                access(1, "X"),
+                access(2, "Y"),
+                r#"<Part Name="Add" UId="10" /><Part Name="Move" UId="11" /><Part Name="Contact" UId="12" />"#.to_string(),
+            ]
+            .concat(),
+            &[
+                wire(20, r#"<Powerrail /><NameCon UId="10" Name="en" /><NameCon UId="11" Name="en" /><NameCon UId="12" Name="in" />"#),
+                wire(21, r#"<IdentCon UId="1" /><NameCon UId="10" Name="IN1" />"#),
+                wire(22, r#"<NameCon UId="10" Name="OUT" /><NameCon UId="11" Name="IN" />"#),
+                wire(23, r#"<NameCon UId="11" Name="OUT1" /><IdentCon UId="2" />"#),
+                wire(24, r#"<IdentCon UId="1" /><NameCon UId="12" Name="operand" />"#),
+                wire(25, r#"<NameCon UId="12" Name="out" /><OpenCon UId="30" />"#),
+            ]
+            .concat(),
+        );
+        let xml = block_doc(
+            "LAD",
+            &[("LAD", &counter), ("LAD", &data), ("LAD", &flgnet("", ""))],
+        );
+        let proj = import_simaticml_xml(&xml, "lossy").expect("import lossy LAD");
+        let ob = pou(&proj, "Net");
+        let texts = rungs(ob);
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        // The R logic cannot nest inside the CTU, so it ends at the right rail.
+        assert_eq!(
+            texts[0],
+            "[XIC(Up) CTU(C1, PV:=?99) OTE(Q) , XIC(A) XIC(B)]"
+        );
+        assert_eq!(texts[1], "[Add(IN1:=X) , Move(OUT1=>Y) , XIC(X)]");
+        for code in [
+            "SIMATICML_LAD_SECONDARY_POWER_DROPPED",
+            "SIMATICML_LAD_COIL_EDGE_DROPPED",
+            "SIMATICML_LAD_OPERAND_UNRESOLVED",
+            "SIMATICML_LAD_DATA_WIRE_DROPPED",
+            "SIMATICML_LAD_DANGLING",
+            "SIMATICML_FLGNET_EMPTY",
+        ] {
+            assert!(
+                has_warning(&proj, code),
+                "missing {code}: {:?}",
+                proj.warnings
+            );
+        }
+        let dropped = proj
+            .warnings
+            .iter()
+            .find(|w| w.code == "SIMATICML_LAD_SECONDARY_POWER_DROPPED")
+            .expect("secondary power warning");
+        assert_eq!(dropped.path, "block:Net#network1");
+    }
+
+    #[test]
+    fn fbd_flgnet_and_mixed_scl_blocks_stay_reported() {
+        let net = flgnet(
+            &[
+                access(1, "A"),
+                access(2, "Q"),
+                r#"<Part Name="A" UId="10" /><Part Name="Coil" UId="11" />"#.to_string(),
+            ]
+            .concat(),
+            &[
+                wire(20, r#"<IdentCon UId="1" /><NameCon UId="10" Name="in1" />"#),
+                wire(
+                    21,
+                    r#"<NameCon UId="10" Name="out" /><NameCon UId="11" Name="in" />"#,
+                ),
+                wire(
+                    22,
+                    r#"<IdentCon UId="2" /><NameCon UId="11" Name="operand" />"#,
+                ),
+            ]
+            .concat(),
+        );
+        let proj = import_simaticml_xml(&block_doc("FBD", &[("FBD", &net)]), "fbd")
+            .expect("import FBD block");
+        assert_eq!(pou(&proj, "Net").body, PouBody::Empty);
         let warning = proj
             .warnings
             .iter()
             .find(|w| w.code == "SIMATICML_FLGNET_PARTIAL")
             .expect("FlgNet warning");
         assert_eq!(warning.severity, plc_ir::Severity::Warning);
-        assert_eq!(warning.path, "block:Main");
+        assert_eq!(warning.path, "block:Net");
         for needle in [
-            "network 1 'Motor seal-in'",
-            "LAD",
-            "3 part(s) [Contact, Coil, Call Motor_FC]",
-            "2 operand(s) [Start_PB, Motor_Out]",
-            "5 wire(s)",
+            "network 1",
+            "FBD",
+            "2 part(s) [A, Coil]",
+            "2 operand(s) [A, Q]",
+            "3 wire(s)",
         ] {
             assert!(
                 warning.message.contains(needle),
@@ -1002,6 +1919,57 @@ mod tests {
                 warning.message
             );
         }
+
+        // SCL + LAD in one block: SCL stays the body, the LAD network is reported.
+        let lad = flgnet(
+            &[
+                access(1, "A"),
+                access(2, "Q"),
+                r#"<Part Name="Contact" UId="10" /><Part Name="Coil" UId="11" />"#.to_string(),
+            ]
+            .concat(),
+            &[
+                wire(20, r#"<Powerrail /><NameCon UId="10" Name="in" />"#),
+                wire(
+                    21,
+                    r#"<IdentCon UId="1" /><NameCon UId="10" Name="operand" />"#,
+                ),
+                wire(
+                    22,
+                    r#"<NameCon UId="10" Name="out" /><NameCon UId="11" Name="in" />"#,
+                ),
+                wire(
+                    23,
+                    r#"<IdentCon UId="2" /><NameCon UId="11" Name="operand" />"#,
+                ),
+            ]
+            .concat(),
+        );
+        let scl = r#"<StructuredText xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/StructuredText/v3"><Token Text="Q" /><Blank /><Token Text=":=" /><Blank /><Token Text="A" /><Token Text=";" /></StructuredText>"#;
+        let proj = import_simaticml_xml(&block_doc("LAD", &[("SCL", scl), ("LAD", &lad)]), "mixed")
+            .expect("import mixed block");
+        assert_eq!(st_body(pou(&proj, "Net")), "Q := A;");
+        assert!(has_warning(&proj, "SIMATICML_FLGNET_PARTIAL"));
+        assert!(has_warning(&proj, "SIMATICML_LANGUAGE_MIXED"));
+    }
+
+    #[test]
+    fn slice_access_renders_in_attribute_and_token_forms() {
+        let mut out = String::new();
+        let doc = Document::parse(
+            r#"<Access Scope="GlobalVariable"><Symbol><Component Name="DB 1" /><Component Name="Word" SliceAccessModifier="b1" /></Symbol></Access>"#,
+        )
+        .expect("xml");
+        render_access(doc.root_element(), &mut out, &mut BTreeSet::new());
+        assert_eq!(out, "\"DB 1\".Word.%B1");
+
+        let mut out = String::new();
+        let doc = Document::parse(
+            r#"<Access Scope="GlobalVariable"><Symbol><Component Name="DB_Motor" /><Token Text="." /><Component Name="Status" /><Token Text="." /><Token Text="%X0" /></Symbol></Access>"#,
+        )
+        .expect("xml");
+        render_access(doc.root_element(), &mut out, &mut BTreeSet::new());
+        assert_eq!(out, "DB_Motor.Status.%X0");
     }
 
     #[test]
