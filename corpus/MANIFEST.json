@@ -1,0 +1,381 @@
+{
+  "schema_version": 1,
+  "manifest_id": "maiyulao-plc-dirty-corpus",
+  "spec_ref": "docs/ARCHITECTURE_SPEC_V1.md §8.1 / §8.2 / §8.3 M13a",
+  "verified_at": "2027-01-01",
+  "verification_method": "URL 可达性与 license 由 M13a 作者在有外网的环境中实测（HTTP 200 + 下载内容）；sha256 为当次实际下载字节的 SHA-256。pending_pin 表示上游字节不稳定或尚未锁定，脚本下载时会把实测哈希写入 corpus/data/LOCK.json。",
+  "policy": {
+    "license_policy": "disk_only_test_no_embed",
+    "data_dir": "corpus/data",
+    "embed_forbidden": [
+      "include_bytes!",
+      "include_str!"
+    ],
+    "redistribution": "forbidden: 外部语料只允许测试期从 corpus/data/ 磁盘读取，不进 git、不进二进制、不随 crate/release 分发",
+    "allowed_hosts": [
+      "raw.githubusercontent.com",
+      "codeload.github.com",
+      "plcopen.org",
+      "www.plcopen.org"
+    ]
+  },
+  "sources": [
+    {
+      "id": "oscat-basic",
+      "name": "OSCAT Basic (legacy archive, rel335 ST text export)",
+      "repo_or_url": "https://github.com/eclipse-oscat/oscat-libs-archive",
+      "homepage": "https://eclipse.dev/oscat",
+      "license": "LicenseRef-OSCAT-Basic-Legacy-2013",
+      "project_license": "EPL-2.0",
+      "license_status": "verified",
+      "license_evidence_url": "https://raw.githubusercontent.com/eclipse-oscat/oscat-libs-archive/e2f15cb7778f10631afceb94b0cfbfd88c0c338e/OSCAT_BASIC_LIB/License%20Agreement.md",
+      "license_note": "Eclipse OSCAT 项目本身为 EPL-2.0（projects.eclipse.org/projects/iot.oscat）。但 oscat-libs-archive 是只读历史归档，官方声明其中的 legacy 版本不受 EPL-2.0 约束，仍适用 2013 年原始 License Agreement（私用/商用免费，再分发须免费并注明 www.oscat.de）。无论哪种许可都按 disk_only_test_no_embed 处理，绝不进 git/二进制。",
+      "formats": [
+        "st",
+        "codesys-export-txt"
+      ],
+      "encoding_note": "OSCAT_BASIC_335.TXT 为 ISO-8859-1（非 UTF-8），是刻意保留的脏语料：L1 门禁必须不 panic。",
+      "license_policy": "disk_only_test_no_embed",
+      "verified_url": "https://github.com/eclipse-oscat/oscat-libs-archive",
+      "pin": {
+        "kind": "git_commit",
+        "ref": "e2f15cb7778f10631afceb94b0cfbfd88c0c338e"
+      },
+      "gates": [
+        "L1",
+        "L2",
+        "L3",
+        "L4"
+      ],
+      "artifacts": [
+        {
+          "name": "OSCAT_BASIC_335.TXT",
+          "url": "https://raw.githubusercontent.com/eclipse-oscat/oscat-libs-archive/e2f15cb7778f10631afceb94b0cfbfd88c0c338e/OSCAT_BASIC_LIB/ARCHIVE/rel335/OSCAT_BASIC_335.TXT",
+          "dest": "oscat-basic/OSCAT_BASIC_335.TXT",
+          "formats": [
+            "st",
+            "codesys-export-txt"
+          ],
+          "size_bytes": 607684,
+          "max_bytes": 4194304,
+          "sha256": "cc08b2231f9e3a8317df36096f14b082c950d7a35db37664856c26b0933ff6ab",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "License Agreement.md",
+          "url": "https://raw.githubusercontent.com/eclipse-oscat/oscat-libs-archive/e2f15cb7778f10631afceb94b0cfbfd88c0c338e/OSCAT_BASIC_LIB/License%20Agreement.md",
+          "dest": "oscat-basic/LICENSE-AGREEMENT.md",
+          "formats": [
+            "license-text"
+          ],
+          "size_bytes": 3497,
+          "max_bytes": 65536,
+          "sha256": "aba07bffa9a8c6864f4fbc8bc187e0ca39e5a68671dd8ddf6b3f3f68cde691e1",
+          "pin_status": "pinned",
+          "extract": null
+        }
+      ]
+    },
+    {
+      "id": "openplc-examples",
+      "name": "OpenPLC Editor official examples (PLCopen TC6 v2.01 plc.xml + ST)",
+      "repo_or_url": "https://github.com/thiagoralves/editor",
+      "homepage": "https://github.com/thiagoralves/OpenPLC_Editor",
+      "license": "GPL-2.0-only",
+      "license_status": "verified",
+      "license_evidence_url": "https://raw.githubusercontent.com/thiagoralves/editor/d18889e683840eb6e721c0d5538be9119aff64fd/COPYING",
+      "license_note": "examples/ 位于 OpenPLC_Editor 的 editor 子模块（OpenPLC_Editor@2b4add40 指向 editor@d18889e6），仓库 COPYING 为 GPLv2 文本；未逐文件核对 or-later 声明，按更严格的 GPL-2.0-only 登记。GPL 语料绝不可编入 AGPL 二进制或随包分发，只做测试期磁盘读取。",
+      "formats": [
+        "plcopen-tc6-xml-v2.01",
+        "st"
+      ],
+      "license_policy": "disk_only_test_no_embed",
+      "verified_url": "https://github.com/thiagoralves/editor/tree/d18889e683840eb6e721c0d5538be9119aff64fd/examples",
+      "pin": {
+        "kind": "git_commit",
+        "ref": "d18889e683840eb6e721c0d5538be9119aff64fd"
+      },
+      "gates": [
+        "L1",
+        "L2",
+        "L3",
+        "L4"
+      ],
+      "artifacts": [
+        {
+          "name": "Blink/plc.xml",
+          "url": "https://raw.githubusercontent.com/thiagoralves/editor/d18889e683840eb6e721c0d5538be9119aff64fd/examples/Blink/plc.xml",
+          "dest": "openplc-examples/Blink/plc.xml",
+          "formats": [
+            "plcopen-tc6-xml-v2.01"
+          ],
+          "size_bytes": 13682,
+          "max_bytes": 1048576,
+          "sha256": "38b18912864678019d34cf2623dfa2cd7f9bf916a214e09d82a0a6c16a6805d1",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "Blink/blink.st",
+          "url": "https://raw.githubusercontent.com/thiagoralves/editor/d18889e683840eb6e721c0d5538be9119aff64fd/examples/Blink/blink.st",
+          "dest": "openplc-examples/Blink/blink.st",
+          "formats": [
+            "st"
+          ],
+          "size_bytes": 401,
+          "max_bytes": 1048576,
+          "sha256": "42c01e58ba361461b46910b2f36189879046d29b1b5bf6b2ee65449344e18ca0",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "Traffic_Light_FBD/plc.xml",
+          "url": "https://raw.githubusercontent.com/thiagoralves/editor/d18889e683840eb6e721c0d5538be9119aff64fd/examples/Traffic_Light_FBD/plc.xml",
+          "dest": "openplc-examples/Traffic_Light_FBD/plc.xml",
+          "formats": [
+            "plcopen-tc6-xml-v2.01"
+          ],
+          "size_bytes": 18794,
+          "max_bytes": 1048576,
+          "sha256": "2d42be053d6fd9509c45d7a72ce5ea4802361c318216f527c18128f54779060d",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "Multi_Language/plc.xml",
+          "url": "https://raw.githubusercontent.com/thiagoralves/editor/d18889e683840eb6e721c0d5538be9119aff64fd/examples/Multi_Language/plc.xml",
+          "dest": "openplc-examples/Multi_Language/plc.xml",
+          "formats": [
+            "plcopen-tc6-xml-v2.01"
+          ],
+          "size_bytes": 51158,
+          "max_bytes": 1048576,
+          "sha256": "8c2d996344782ac16a3b84a88fa685579b4f991f09cdad5ed0df8d9137a18b58",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "Random_Generator_Pragma/plc.xml",
+          "url": "https://raw.githubusercontent.com/thiagoralves/editor/d18889e683840eb6e721c0d5538be9119aff64fd/examples/Random_Generator_Pragma/plc.xml",
+          "dest": "openplc-examples/Random_Generator_Pragma/plc.xml",
+          "formats": [
+            "plcopen-tc6-xml-v2.01"
+          ],
+          "size_bytes": 12043,
+          "max_bytes": 1048576,
+          "sha256": "5a9db3467177da67e8611dd2daa74ff86c8649aa4bbb0f222fd65b4df14cceb7",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "COPYING",
+          "url": "https://raw.githubusercontent.com/thiagoralves/editor/d18889e683840eb6e721c0d5538be9119aff64fd/COPYING",
+          "dest": "openplc-examples/COPYING",
+          "formats": [
+            "license-text"
+          ],
+          "size_bytes": 18092,
+          "max_bytes": 65536,
+          "sha256": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+          "pin_status": "pinned",
+          "extract": null
+        }
+      ]
+    },
+    {
+      "id": "agents4plc-v2",
+      "name": "Agents4PLC Dataset v2.0 (70 medium + 3 hard, plus high-fidelity set)",
+      "repo_or_url": "https://github.com/Luoji-zju/Agents4PLC_release",
+      "homepage": "https://arxiv.org/abs/2410.14209",
+      "license": "Apache-2.0",
+      "license_status": "verified",
+      "license_evidence_url": "https://raw.githubusercontent.com/Luoji-zju/Agents4PLC_release/774e640e8c0b254b5d0bac86836e40b233a276a8/LICENSE",
+      "license_note": "仓库 LICENSE 为 Apache-2.0（同数据集亦在 huggingface.co/datasets/Luoji-zju/Agents4PLC_dataset_v2 以 apache-2.0 发布）。JSONL 记录含自然语言需求、nuXmv 性质与参考 ST；参考答案仅用于 L1/L4/L5，不用于训练或分发。",
+      "formats": [
+        "jsonl",
+        "st-embedded-in-json"
+      ],
+      "license_policy": "disk_only_test_no_embed",
+      "verified_url": "https://github.com/Luoji-zju/Agents4PLC_release/tree/774e640e8c0b254b5d0bac86836e40b233a276a8/benchmark_v2",
+      "pin": {
+        "kind": "git_commit",
+        "ref": "774e640e8c0b254b5d0bac86836e40b233a276a8"
+      },
+      "gates": [
+        "L1",
+        "L4",
+        "L5"
+      ],
+      "artifacts": [
+        {
+          "name": "benchmark_v2/medium.jsonl",
+          "url": "https://raw.githubusercontent.com/Luoji-zju/Agents4PLC_release/774e640e8c0b254b5d0bac86836e40b233a276a8/benchmark_v2/medium.jsonl",
+          "dest": "agents4plc-v2/medium.jsonl",
+          "formats": [
+            "jsonl"
+          ],
+          "size_bytes": 350920,
+          "max_bytes": 8388608,
+          "sha256": "e541d29c5157c3b10f8f1db4c2153c0d7e68b663db0f0383e6a7d694816fc612",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "benchmark_v2/hard.jsonl",
+          "url": "https://raw.githubusercontent.com/Luoji-zju/Agents4PLC_release/774e640e8c0b254b5d0bac86836e40b233a276a8/benchmark_v2/hard.jsonl",
+          "dest": "agents4plc-v2/hard.jsonl",
+          "formats": [
+            "jsonl"
+          ],
+          "size_bytes": 40735,
+          "max_bytes": 8388608,
+          "sha256": "49a595e039ec913822e6fc8946fb647ea5282f364ad15de44676327930e38d59",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "benchmark_v2/high-fidelity.jsonl",
+          "url": "https://raw.githubusercontent.com/Luoji-zju/Agents4PLC_release/774e640e8c0b254b5d0bac86836e40b233a276a8/benchmark_v2/high-fidelity.jsonl",
+          "dest": "agents4plc-v2/high-fidelity.jsonl",
+          "formats": [
+            "jsonl"
+          ],
+          "size_bytes": 227780,
+          "max_bytes": 8388608,
+          "sha256": "e1898bbf67bb52d64113cecdcff683bd1920bf8d8f1436e17b60b0f208444950",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "LICENSE",
+          "url": "https://raw.githubusercontent.com/Luoji-zju/Agents4PLC_release/774e640e8c0b254b5d0bac86836e40b233a276a8/LICENSE",
+          "dest": "agents4plc-v2/LICENSE",
+          "formats": [
+            "license-text"
+          ],
+          "size_bytes": 11357,
+          "max_bytes": 65536,
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "pin_status": "pinned",
+          "extract": null
+        }
+      ]
+    },
+    {
+      "id": "plcworld",
+      "name": "PLCWorld closed-loop plant simulation benchmark (arXiv:2610.02982)",
+      "repo_or_url": "https://github.com/yunji0516/PLCWorld",
+      "homepage": "https://yunji0516.github.io/PLCWorld",
+      "license": "NOASSERTION",
+      "license_status": "unverified",
+      "license_evidence_url": null,
+      "license_note": "截至 2027-01-01，仓库 85e35371 根目录与 README 均无 LICENSE / 许可声明；arXiv 论文本身为 CC-BY-4.0，但不覆盖代码与任务数据。许可未明确前默认拒绝下载，必须显式传 --allow-unverified-license，且结果严禁再分发。",
+      "formats": [
+        "st",
+        "json",
+        "markdown",
+        "tar.gz"
+      ],
+      "license_policy": "disk_only_test_no_embed",
+      "verified_url": "https://github.com/yunji0516/PLCWorld/tree/85e3537138df77e710fece9e64440b8cdead00bc",
+      "pin": {
+        "kind": "git_commit",
+        "ref": "85e3537138df77e710fece9e64440b8cdead00bc"
+      },
+      "gates": [
+        "L1",
+        "L4"
+      ],
+      "artifacts": [
+        {
+          "name": "inputs/manifest.json",
+          "url": "https://raw.githubusercontent.com/yunji0516/PLCWorld/85e3537138df77e710fece9e64440b8cdead00bc/inputs/manifest.json",
+          "dest": "plcworld/inputs-manifest.json",
+          "formats": [
+            "json"
+          ],
+          "size_bytes": 44452,
+          "max_bytes": 1048576,
+          "sha256": "d446e12f52e3adcf7a5ba7767ee842553edf1e390f9b209cc87d22d324949504",
+          "pin_status": "pinned",
+          "extract": null
+        },
+        {
+          "name": "PLCWorld source tarball @85e35371",
+          "url": "https://codeload.github.com/yunji0516/PLCWorld/tar.gz/85e3537138df77e710fece9e64440b8cdead00bc",
+          "dest": "plcworld/PLCWorld-85e35371.tar.gz",
+          "formats": [
+            "tar.gz",
+            "st",
+            "json"
+          ],
+          "size_bytes": 388685148,
+          "max_bytes": 536870912,
+          "sha256": null,
+          "pin_status": "pending_pin",
+          "pin_note": "codeload 动态打包的 tar.gz 字节不保证跨时间稳定，故不写死 SHA-256；下载后实测哈希记录到 corpus/data/LOCK.json。体积约 371 MiB（含 3D replay 资产），仅 --only plcworld 显式拉取。",
+          "extract": "tar.gz",
+          "max_extracted_bytes": 2147483648,
+          "max_members": 200000
+        }
+      ]
+    },
+    {
+      "id": "plcopen-tc6",
+      "name": "PLCopen TC6 XML v2.01 official schema + technical paper (examples in §9)",
+      "repo_or_url": "https://plcopen.org/downloads",
+      "homepage": "https://www.plcopen.org/standards/xml-echange",
+      "license": "LicenseRef-PLCopen-Copyright",
+      "license_status": "verified",
+      "license_evidence_url": "https://www.plcopen.org/download_file/force/df0925d6-8953-4d87-a12d-f603ad25ddc6/342",
+      "license_note": "PLCopen 官方下载，文档注明 Copyright © 2003-2009 by PLCopen. All rights reserved.；未授予再分发权，因此 XSD 与规范 PDF（§9 含 SFC/LD 等官方示例）只允许本地下载后测试期读取，严禁提交或嵌入。真实可校验的 v2.01 工程样例由 openplc-examples 提供。",
+      "formats": [
+        "xsd",
+        "zip",
+        "pdf"
+      ],
+      "license_policy": "disk_only_test_no_embed",
+      "verified_url": "https://plcopen.org/downloads",
+      "pin": {
+        "kind": "vendor_download",
+        "ref": "tc6_xml_v201"
+      },
+      "gates": [
+        "L1",
+        "L3"
+      ],
+      "artifacts": [
+        {
+          "name": "PLCopen XML v2.01 XSD (zip)",
+          "url": "https://plcopen.org/download_file/force/d397ab98-6a21-47d5-9fb1-37da9e94ef34/342/",
+          "dest": "plcopen-tc6/tc6_xml_v201_xsd.zip",
+          "formats": [
+            "zip",
+            "xsd"
+          ],
+          "size_bytes": 7431,
+          "max_bytes": 1048576,
+          "sha256": "2e412f478a21fdedaf758cb7da19e333bcbf95e30b56ee24293f09dc32244b99",
+          "pin_status": "pinned",
+          "extract": "zip",
+          "max_extracted_bytes": 4194304,
+          "max_members": 16
+        },
+        {
+          "name": "XML Formats for IEC 61131-3 v2.01 technical paper (PDF)",
+          "url": "https://www.plcopen.org/download_file/force/df0925d6-8953-4d87-a12d-f603ad25ddc6/342",
+          "dest": "plcopen-tc6/tc6_xml_v201_technical_doc.pdf",
+          "formats": [
+            "pdf"
+          ],
+          "size_bytes": 508440,
+          "max_bytes": 16777216,
+          "sha256": "446dfb76bfb5e864908f9594820fdfd2a436073783a8b8cf3465100d17610209",
+          "pin_status": "pinned",
+          "extract": null
+        }
+      ]
+    }
+  ]
+}
