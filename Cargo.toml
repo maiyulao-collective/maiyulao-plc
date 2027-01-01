@@ -6,6 +6,7 @@ members = [
     "crates/plc-render",
     "crates/plc-lint",
     "crates/plc-sim",
+    "crates/plc-vm",
     "crates/plc-cli",
 ]
 
@@ -29,6 +30,11 @@ plc-io = { path = "crates/plc-io" }
 plc-render = { path = "crates/plc-render" }
 plc-lint = { path = "crates/plc-lint" }
 plc-sim = { path = "crates/plc-sim" }
+plc-vm = { path = "crates/plc-vm" }
+
+# JS/TS VM (M11, docs/ARCHITECTURE_SPEC_V1.md §5.1 / D2): Apache-2.0, pinned to an
+# exact commit (never `master`); only `crates/plc-vm/src/engine.rs` may use it.
+qa-agent-vm = { git = "https://github.com/quickagent-lab/quickagent", rev = "c564d307b0506d91126e2b1c7faf62b6718b388f", default-features = false }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
