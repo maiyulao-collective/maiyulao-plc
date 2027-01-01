@@ -111,6 +111,7 @@ jobs:
             --timeout 30 \
             --limit "$LIMIT" \
             --out-dir "$out" \
+            --save-matrix "$out/matrix.json" \
             --fail-on-l1-crash
           rc=$?
           if [ -f "$out/quality-report.md" ]; then
@@ -131,5 +132,15 @@ jobs:
             ${{ runner.temp }}/stress-out/stress-report.json
             ${{ runner.temp }}/stress-out/quality-report.md
             ${{ runner.temp }}/stress-out/performance-report.md
+            ${{ runner.temp }}/stress-out/matrix.json
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Upload Ubuntu 24.04 (GLIBC 2.39) CLI for Sandscale reuse
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: maiyulao-plc-linux-x64-js-vm
+          path: target/release/maiyulao-plc
+          if-no-files-found: error
+          retention-days: 7

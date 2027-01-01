@@ -86,6 +86,40 @@ fn appends_missing_closer_when_st_header_lacks_end_keyword() {
 }
 
 #[test]
+fn does_not_append_stray_end_program_after_configuration() {
+    let body = "PROGRAM main\nVAR\n    x : BOOL;\nEND_VAR\nx := TRUE;\nEND_PROGRAM\n\nCONFIGURATION cfg\nRESOURCE r ON PLC\n    TASK t(INTERVAL := T#100ms, PRIORITY := 1);\n    PROGRAM p WITH t : main;\nEND_RESOURCE\nEND_CONFIGURATION\n";
+    let project = Project {
+        schema_version: IR_SCHEMA_VERSION.into(),
+        name: "main".into(),
+        source_format: SourceFormat::StructuredText,
+        data_types: Vec::new(),
+        global_tags: Vec::new(),
+        pous: vec![Pou {
+            name: "main".into(),
+            kind: PouKind::Program,
+            language: PouLanguage::St,
+            return_type: None,
+            variables: Vec::new(),
+            body: PouBody::StructuredText(body.into()),
+            span: None,
+        }],
+        warnings: Vec::new(),
+    };
+    let export = export_project_st_with_warnings(&project);
+    assert_eq!(
+        export.source.matches("END_PROGRAM").count(),
+        1,
+        "{}",
+        export.source
+    );
+    assert!(
+        export.source.trim_end().ends_with("END_CONFIGURATION"),
+        "{}",
+        export.source
+    );
+}
+
+#[test]
 fn omits_semicolon_after_end_struct_and_end_union() {
     let project = Project {
         schema_version: IR_SCHEMA_VERSION.into(),

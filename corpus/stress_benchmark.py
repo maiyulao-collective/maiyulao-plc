@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""Large-scale multi-format PLC stress test, quality report, and performance benchmark.
+"""Large-scale multi-format PLC stress test, funnel evaluator, and dual report generator.
 
-Runs the compiled `maiyulao-plc` binary (ideally built with `--features js-vm`)
-plus optional pinned `ironplcc` / `ironplcvm` across an external PLC corpus
-directory (e.g. `maiyulao-plc-corpus` checked out outside the repository).
+Implements the merged AGY + Hark evaluation standard (`docs/TESTING_METHODOLOGY_V1.md`):
+- **Separated L4 pipelines** (never mixed!):
+  - `L4_raw`: original `.st` / `.scl` / `.st_archive` fed verbatim to `ironplcc` (reference baseline only).
+  - `L4_export_file`: `import -> export-st -> ironplcc (+ ironplcvm)` for ALL imported files (product metric).
+  - Enforces `export_never_worse_than_raw`: flags any `.st`/`.scl` file where `L4_raw` reaches a
+    deeper stage than `L4_export_file`.
+- **Single deepest-stage funnel state per file** (`rejected`, `imported`, `exported`,
+  `parse_fail`, `semantic_fail`, `checked_no_program_unexpected`, `checked_no_program_expected`,
+  `executed`) + **ONE first blocking error code per file** (separate from raw diagnostic counts).
+- **Version-pinned `upstream_limit` bucket** (`ironplc` v0.267.0 `P9999`/`P4070`,
+  `qa-agent-vm` 100 KB `TS_PROGRAM` cap) — neither counted as `pass` nor product `fail`.
+- **Per-file baseline ratchet matrix** (`--save-matrix` / `--compare-matrix`).
+- **Performance thresholds** (warn/fail flags for `wall`, `p95`, `max`, `peak_child_rss`, `timeouts`).
 
-Collects:
-- L1: inspect crash/panic/timeout/OOM safety + import vs structured rejection
-- L2: LossyLedger three-bucket conservation
-- L3: PLCopen XML roundtrip projection equivalence (`.xml` sources)
-- L4: ST export (`export-st`) + real `ironplcc` compile/check + `ironplcvm` run
-- L5: `decompile` -> `eval` (js-vm) semantic fingerprint roundtrip
-- Performance: per-stage wall-clock latency (p50/p95/p99/max ms), throughput,
-  and peak child RSS (KiB via `resource.getrusage(RUSAGE_CHILDREN)`).
-
-Outputs (in `--out-dir`):
-- `stress-report.json` (full per-source/per-format aggregates + failure samples)
-- `quality-report.md` (human-readable pass rates & failure taxonomy)
-- `performance-report.md` (latency percentiles, throughput, slowest outliers)
+Outputs (`--out-dir`):
+- `stress-report.json`
+- `quality-report.md`
+- `performance-report.md`
+- optional `--save-matrix` per-file ratchet JSON
 """
 
 from __future__ import annotations
@@ -45,6 +47,13 @@ IRONPLC_CODE_RE = re.compile(r"error\[(P\d{4})\]")
 NO_PROGRAM_CODE = "P4020"
 TOOL_UNAVAILABLE = "TOOL_UNAVAILABLE"
 
+# Pinned upstream tool limits (never counted as pass or silently ignored).
+UPSTREAM_LIMIT_CODES = frozenset({"P9999", "P4070"})
+UPSTREAM_LIMIT_L5_SUBSTR = "TS_PROGRAM source exceeds 100000 bytes"
+
+# Parse/syntax family codes in IronPLC v0.267.0.
+PARSE_ERROR_CODES = frozenset({"P0001", "P0002", "P0003", "P0004", "P0005", "P0006", "P0007", "P0008", "P0009"})
+
 EXT_TO_FORMAT: Dict[str, str] = {
     ".st": "st",
     ".scl": "scl",
@@ -64,8 +73,23 @@ EXT_TO_FORMAT: Dict[str, str] = {
     ".json": "ir_json",
 }
 
-ST_DIRECT_FORMATS = frozenset({"st", "scl", "st_archive"})
+RAW_ST_FORMATS = frozenset({"st", "scl", "st_archive"})
 LEDGER_KEYS = ("exact_preserved", "unknown_bagged", "degraded_or_dropped", "source_items_total")
+
+# Monotonic rank for deepest-stage ratchet comparison.
+STAGE_RANK: Dict[str, int] = {
+    "crash": 0,
+    "rejected": 1,
+    "imported": 2,
+    "exported": 3,
+    "parse_fail": 4,
+    "semantic_fail": 5,
+    "upstream_limit": 5,
+    "checked_no_program_unexpected": 6,
+    "checked_no_program_expected": 7,
+    "compiled_vm_unavailable": 8,
+    "executed": 9,
+}
 
 
 def percentile(values: Sequence[float], pct: float) -> float:
@@ -85,7 +109,6 @@ def run_cmd(
     timeout_s: float,
     max_mem_mb: int = 2048,
 ) -> Tuple[Optional[int], str, str, bool, float]:
-    """Run subprocess with timeout, process-group kill, and wall-clock duration (ms)."""
     env = dict(os.environ)
     env["RUST_BACKTRACE"] = "0"
     env["NO_COLOR"] = "1"
@@ -181,6 +204,12 @@ def pou_projection(summary: Any) -> Tuple[Any, List[Dict[str, Any]]]:
     return summary.get("global_tag_count"), pous
 
 
+def has_program_pou(summary: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(summary, dict):
+        return False
+    return any(isinstance(p, dict) and p.get("kind") == "Program" for p in (summary.get("pous") or []))
+
+
 def collect_corpus_files(corpus_dir: Path, limit: int = 0) -> List[Dict[str, Any]]:
     catalog = corpus_dir / "CATALOG.json"
     entries: List[Dict[str, Any]] = []
@@ -234,12 +263,91 @@ def stage_st_for_ironplc(src: Path, work: Path) -> Path:
         is_utf8 = False
     if src.suffix.lower() == ".st" and is_utf8:
         return src
-    staged = work / "source.st"
+    staged = work / "raw_source.st"
     if is_utf8:
         staged.write_bytes(raw)
     else:
         staged.write_text(raw.decode("latin-1"), encoding="utf-8")
     return staged
+
+
+def run_ironplc_pipeline(
+    st_path: Path,
+    work: Path,
+    prefix: str,
+    ironplcc: Path,
+    ironplcvm: Optional[Path],
+    profile: str,
+    timeout_s: float,
+    expect_program: bool,
+) -> Tuple[Dict[str, Any], float]:
+    """Run compile (+ optional check/run) and return (funnel_record, elapsed_ms)."""
+    t_ms = 0.0
+    iplc = work / f"{prefix}.iplc"
+    rc_c, o_c, e_c, to_c, ms_c = run_cmd(
+        [str(ironplcc), "compile", str(st_path), "--output", str(iplc), "--profile", profile],
+        timeout_s,
+    )
+    t_ms += ms_c
+    diag = ANSI_RE.sub("", e_c or o_c)
+    if to_c:
+        return {"stage": "parse_fail", "status": "fail", "outcome": "timeout", "first_code": "timeout", "all_codes": []}, t_ms
+    if rc_c != 0 or not iplc.is_file():
+        if NO_PROGRAM_CODE in diag:
+            rc_k, o_k, e_k, to_k, ms_k = run_cmd(
+                [str(ironplcc), "check", str(st_path), "--profile", profile],
+                timeout_s,
+            )
+            t_ms += ms_k
+            if to_k:
+                return {"stage": "parse_fail", "status": "fail", "outcome": "timeout", "first_code": "timeout", "all_codes": []}, t_ms
+            if rc_k == 0:
+                stage = "checked_no_program_unexpected" if expect_program else "checked_no_program_expected"
+                return {
+                    "stage": stage,
+                    "status": "checked_no_program",
+                    "expected_no_entry": not expect_program,
+                    "first_code": "",
+                    "all_codes": [],
+                }, t_ms
+            diag = ANSI_RE.sub("", e_k or o_k)
+        ordered_codes = IRONPLC_CODE_RE.findall(diag)
+        first_code = ordered_codes[0] if ordered_codes else "unknown_compile_error"
+        unique_codes = sorted(set(ordered_codes))
+        if first_code in UPSTREAM_LIMIT_CODES:
+            return {
+                "stage": "upstream_limit",
+                "status": "upstream_limit",
+                "first_code": first_code,
+                "all_codes": unique_codes[:8],
+                "detail": short_diag(diag),
+            }, t_ms
+        stage = "parse_fail" if first_code in PARSE_ERROR_CODES else "semantic_fail"
+        return {
+            "stage": stage,
+            "status": "fail",
+            "first_code": first_code,
+            "all_codes": unique_codes[:8],
+            "detail": short_diag(diag),
+        }, t_ms
+
+    if ironplcvm is None:
+        return {"stage": "compiled_vm_unavailable", "status": "compiled_vm_unavailable", "first_code": "", "all_codes": []}, t_ms
+
+    rc_v, _o_v, e_v, to_v, ms_v = run_cmd([str(ironplcvm), "run", str(iplc), "--scans", "1"], timeout_s)
+    t_ms += ms_v
+    if to_v:
+        return {"stage": "semantic_fail", "status": "fail", "outcome": "timeout", "first_code": "vm_timeout", "all_codes": []}, t_ms
+    if rc_v == 0:
+        return {"stage": "executed", "status": "pass", "first_code": "", "all_codes": []}, t_ms
+    return {
+        "stage": "semantic_fail",
+        "status": "fail",
+        "outcome": "runtime_error",
+        "first_code": "vm_runtime_error",
+        "all_codes": [],
+        "detail": short_diag(e_v),
+    }, t_ms
 
 
 def evaluate_one(
@@ -265,11 +373,14 @@ def evaluate_one(
             "format": fmt,
             "size_bytes": entry["size_bytes"],
             "timings_ms": {},
+            "timeouts": 0,
         }
 
         # L1: inspect
         rc, out, err, timed_out, ms = run_cmd([str(cli), "inspect", str(p)], timeout_s)
         res["timings_ms"]["L1_inspect"] = round(ms, 2)
+        if timed_out:
+            res["timeouts"] += 1
         crash = classify_crash(rc, err, timed_out)
         summary: Optional[Dict[str, Any]] = None
         if crash:
@@ -281,6 +392,7 @@ def evaluate_one(
                     "status": "pass",
                     "outcome": "imported",
                     "pou_count": summary.get("pou_count", 0),
+                    "has_program": has_program_pou(summary),
                     "warning_count": summary.get("warning_count", 0),
                 }
             except ValueError:
@@ -289,29 +401,31 @@ def evaluate_one(
             res["L1"] = {"status": "pass", "outcome": "rejected", "detail": short_diag(err)}
 
         imported = res["L1"].get("outcome") == "imported"
+        expect_prog = bool(res["L1"].get("has_program", False))
 
         # L2: ledger conservation
         if not imported or summary is None:
             res["L2"] = {"status": "skipped"}
         else:
             ok = check_ledger_obj(summary)
-            if ok is None:
-                res["L2"] = {"status": "unsupported_by_cli"}
-            else:
-                res["L2"] = {"status": "pass" if ok else "fail"}
+            res["L2"] = {"status": "unsupported_by_cli" if ok is None else ("pass" if ok else "fail")}
 
-        # L3: XML roundtrip (only PLCopen/SimaticML/TwinCAT .xml)
+        # L3: XML roundtrip
         if not imported or p.suffix.lower() != ".xml":
             res["L3"] = {"status": "skipped"}
         else:
             rt = work / "roundtrip.xml"
             rc3, _o3, e3, to3, ms3 = run_cmd([str(cli), "convert", str(p), "-o", str(rt), "--to", "plcopen"], timeout_s)
-            cr3 = classify_crash(rc3, e3, to3)
+            if to3:
+                res["timeouts"] += 1
             ms3_total = ms3
+            cr3 = classify_crash(rc3, e3, to3)
             if cr3 or rc3 != 0 or not rt.is_file():
                 res["L3"] = {"status": "fail", "outcome": cr3 or "export_error", "detail": short_diag(e3)}
             else:
                 rc3b, o3b, e3b, to3b, ms3b = run_cmd([str(cli), "inspect", str(rt)], timeout_s)
+                if to3b:
+                    res["timeouts"] += 1
                 ms3_total += ms3b
                 cr3b = classify_crash(rc3b, e3b, to3b)
                 if cr3b or rc3b != 0:
@@ -319,77 +433,77 @@ def evaluate_one(
                 else:
                     try:
                         s2 = json.loads(o3b)
-                        if pou_projection(summary) == pou_projection(s2):
-                            res["L3"] = {"status": "pass"}
-                        else:
-                            res["L3"] = {"status": "fail", "outcome": "mismatch"}
+                        res["L3"] = {"status": "pass"} if pou_projection(summary) == pou_projection(s2) else {"status": "fail", "outcome": "mismatch"}
                     except ValueError:
                         res["L3"] = {"status": "fail", "outcome": "invalid_json"}
             res["timings_ms"]["L3_roundtrip"] = round(ms3_total, 2)
 
-        # L4: export-st + ironplcc compile/check + optional ironplcvm run
+        # L4-raw: reference baseline for original ST/SCL/ST-archive files ONLY.
         if ironplcc is None:
-            res["L4"] = {"status": "unavailable"}
-        elif not imported and fmt not in ST_DIRECT_FORMATS:
-            res["L4"] = {"status": "skipped"}
+            res["L4_raw"] = {"status": "unavailable", "stage": "unavailable"}
+        elif fmt not in RAW_ST_FORMATS:
+            res["L4_raw"] = {"status": "skipped", "stage": "skipped"}
         else:
-            t_l4 = 0.0
-            exp_ok = True
-            if fmt in ST_DIRECT_FORMATS:
-                st_path = stage_st_for_ironplc(p, work)
-                st_origin = "original"
-            else:
-                st_path = work / "export.st"
-                rc4e, _o4e, e4e, to4e, ms4e = run_cmd([str(cli), "export-st", str(p), "-o", str(st_path)], timeout_s)
-                t_l4 += ms4e
-                cr4e = classify_crash(rc4e, e4e, to4e)
-                st_origin = "export-st"
-                if cr4e or rc4e != 0 or not st_path.is_file():
-                    res["L4"] = {"status": "fail", "stage": "export_st", "outcome": cr4e or "export_error", "detail": short_diag(e4e)}
-                    exp_ok = False
-            if exp_ok:
-                iplc = work / "out.iplc"
-                cc_argv = [str(ironplcc), "compile", str(st_path), "--output", str(iplc), "--profile", ironplc_profile]
-                rc4c, o4c, e4c, to4c, ms4c = run_cmd(cc_argv, timeout_s)
-                t_l4 += ms4c
-                diag = ANSI_RE.sub("", e4c or o4c)
-                if to4c:
-                    res["L4"] = {"status": "fail", "stage": "compile", "outcome": "timeout", "origin": st_origin}
-                elif rc4c != 0 or not iplc.is_file():
-                    if NO_PROGRAM_CODE in diag:
-                        chk_argv = [str(ironplcc), "check", str(st_path), "--profile", ironplc_profile]
-                        rc4k, o4k, e4k, to4k, ms4k = run_cmd(chk_argv, timeout_s)
-                        t_l4 += ms4k
-                        if to4k:
-                            res["L4"] = {"status": "fail", "stage": "check", "outcome": "timeout", "origin": st_origin}
-                        elif rc4k == 0:
-                            res["L4"] = {"status": "checked_no_program", "origin": st_origin}
-                        else:
-                            cdiag = ANSI_RE.sub("", e4k or o4k)
-                            codes = sorted(set(IRONPLC_CODE_RE.findall(cdiag)))
-                            res["L4"] = {"status": "fail", "stage": "check", "outcome": "check_error", "origin": st_origin, "codes": codes[:5], "detail": short_diag(cdiag)}
-                    else:
-                        codes = sorted(set(IRONPLC_CODE_RE.findall(diag)))
-                        res["L4"] = {"status": "fail", "stage": "compile", "outcome": "compile_error", "origin": st_origin, "codes": codes[:5], "detail": short_diag(diag)}
-                elif ironplcvm is None:
-                    res["L4"] = {"status": "compiled_vm_unavailable", "origin": st_origin}
-                else:
-                    rc4v, _o4v, e4v, to4v, ms4v = run_cmd([str(ironplcvm), "run", str(iplc), "--scans", "1"], timeout_s)
-                    t_l4 += ms4v
-                    if to4v:
-                        res["L4"] = {"status": "fail", "stage": "run", "outcome": "timeout", "origin": st_origin}
-                    elif rc4v == 0:
-                        res["L4"] = {"status": "pass", "origin": st_origin}
-                    else:
-                        res["L4"] = {"status": "fail", "stage": "run", "outcome": "runtime_error", "origin": st_origin, "detail": short_diag(e4v)}
-            res["timings_ms"]["L4_ironplc"] = round(t_l4, 2)
+            raw_st = stage_st_for_ironplc(p, work)
+            rec_r, ms_r = run_ironplc_pipeline(raw_st, work, "raw", ironplcc, ironplcvm, ironplc_profile, timeout_s, expect_prog)
+            res["L4_raw"] = rec_r
+            res["timings_ms"]["L4_raw"] = round(ms_r, 2)
+            if rec_r.get("outcome") == "timeout":
+                res["timeouts"] += 1
 
-        # L5: decompile -> eval (js-vm) fingerprint roundtrip
+        # L4-export/file: product metric across ALL imported files (including ST/SCL!).
+        if ironplcc is None:
+            res["L4_export"] = {"status": "unavailable", "stage": "unavailable"}
+        elif not imported:
+            res["L4_export"] = {"status": "skipped", "stage": "rejected" if res["L1"].get("outcome") == "rejected" else "crash"}
+        else:
+            exp_st = work / "export.st"
+            rc4e, _o4e, e4e, to4e, ms4e = run_cmd([str(cli), "export-st", str(p), "-o", str(exp_st)], timeout_s)
+            if to4e:
+                res["timeouts"] += 1
+            cr4e = classify_crash(rc4e, e4e, to4e)
+            if cr4e or rc4e != 0 or not exp_st.is_file():
+                res["L4_export"] = {
+                    "stage": "imported",
+                    "status": "fail",
+                    "first_code": cr4e or "export_error",
+                    "all_codes": [],
+                    "detail": short_diag(e4e),
+                }
+                res["timings_ms"]["L4_export"] = round(ms4e, 2)
+            else:
+                rec_e, ms_e = run_ironplc_pipeline(exp_st, work, "exp", ironplcc, ironplcvm, ironplc_profile, timeout_s, expect_prog)
+                res["L4_export"] = rec_e
+                res["timings_ms"]["L4_export"] = round(ms4e + ms_e, 2)
+                if rec_e.get("outcome") == "timeout":
+                    res["timeouts"] += 1
+
+        # Enforce Hark invariant: export must not regress behind raw on ST/SCL.
+        if fmt in RAW_ST_FORMATS and imported and ironplcc is not None:
+            raw_rank = STAGE_RANK.get(res["L4_raw"].get("stage", ""), -1)
+            exp_rank = STAGE_RANK.get(res["L4_export"].get("stage", ""), -1)
+            res["export_regressed_vs_raw"] = raw_rank >= STAGE_RANK["checked_no_program_expected"] and exp_rank < raw_rank
+        else:
+            res["export_regressed_vs_raw"] = False
+
+        # Single deepest funnel stage per file.
+        if res["L1"]["status"] == "fail":
+            res["funnel_stage"] = "crash"
+        elif not imported:
+            res["funnel_stage"] = "rejected"
+        elif ironplcc is not None:
+            res["funnel_stage"] = res["L4_export"].get("stage", "imported")
+        else:
+            res["funnel_stage"] = "imported"
+
+        # L5: decompile -> js-vm eval fingerprint roundtrip (self-consistency).
         if not imported:
             res["L5"] = {"status": "skipped"}
         else:
             code_js = work / "decompiled.js"
             rc5d, o5d, e5d, to5d, ms5d = run_cmd([str(cli), "decompile", str(p), "-o", str(code_js)], timeout_s)
+            if to5d:
+                res["timeouts"] += 1
             t_l5 = ms5d
             cr5d = classify_crash(rc5d, e5d, to5d)
             if cr5d or rc5d != 0 or not code_js.is_file():
@@ -408,10 +522,15 @@ def evaluate_one(
                         res["L5"] = {"status": "decompiled_no_js_vm", "unsupported_count": unsupported_n}
                     else:
                         rc5e, o5e, e5e, to5e, ms5e = run_cmd([str(cli), "eval", str(code_js)], timeout_s)
+                        if to5e:
+                            res["timeouts"] += 1
                         t_l5 += ms5e
                         cr5e = classify_crash(rc5e, e5e, to5e)
                         if cr5e or rc5e != 0:
-                            res["L5"] = {"status": "fail", "stage": "eval", "outcome": cr5e or "eval_error", "unsupported_count": unsupported_n, "detail": short_diag(e5e)}
+                            if UPSTREAM_LIMIT_L5_SUBSTR in e5e:
+                                res["L5"] = {"status": "upstream_limit", "stage": "eval", "outcome": "js_vm_100kb_cap", "unsupported_count": unsupported_n}
+                            else:
+                                res["L5"] = {"status": "fail", "stage": "eval", "outcome": cr5e or "eval_error", "unsupported_count": unsupported_n, "detail": short_diag(e5e)}
                         else:
                             try:
                                 projects = json.loads(o5e).get("projects") or []
@@ -445,68 +564,61 @@ def aggregate(
     wall_s: float,
     peak_rss_kib: int,
     meta: Dict[str, Any],
-) -> Dict[str, Any]:
-    gates = ("L1", "L2", "L3", "L4", "L5")
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    gates = ("L1", "L2", "L3", "L4_raw", "L4_export", "L5")
     overall: Dict[str, Dict[str, int]] = {g: {} for g in gates}
+    funnel: Counter[str] = Counter()
     by_format: Dict[str, Dict[str, Any]] = {}
-    by_source: Dict[str, Dict[str, Any]] = {}
-    l1_reject_reasons: Counter[str] = Counter()
+    first_codes: Counter[str] = Counter()
+    diag_codes: Counter[str] = Counter()
+    code_samples: Dict[str, Dict[str, Any]] = {}
+    upstream_items: List[Dict[str, str]] = []
+    export_regressions: List[Dict[str, str]] = []
     l1_crashes: List[Dict[str, Any]] = []
-    l4_error_codes: Counter[str] = Counter()
-    l4_samples: Dict[str, Dict[str, Any]] = {}
-    l5_fail_reasons: Counter[str] = Counter()
-    l5_samples: Dict[str, Dict[str, Any]] = {}
     timings: Dict[str, List[float]] = defaultdict(list)
+    total_timeouts = 0
 
     for r in results:
         fmt = r["format"]
-        src = r["source_id"]
-        f_bucket = by_format.setdefault(fmt, {"files": 0, "bytes": 0, **{g: Counter() for g in gates}})
-        s_bucket = by_source.setdefault(src, {"files": 0, "bytes": 0, **{g: Counter() for g in gates}})
-        f_bucket["files"] += 1
-        f_bucket["bytes"] += r["size_bytes"]
-        s_bucket["files"] += 1
-        s_bucket["bytes"] += r["size_bytes"]
+        total_timeouts += int(r.get("timeouts", 0))
+        funnel[r["funnel_stage"]] += 1
+        fb = by_format.setdefault(fmt, {"files": 0, "bytes": 0, "funnel": Counter(), **{g: Counter() for g in gates}})
+        fb["files"] += 1
+        fb["bytes"] += r["size_bytes"]
+        fb["funnel"][r["funnel_stage"]] += 1
 
         for g in gates:
             st = r[g]["status"]
             overall[g][st] = overall[g].get(st, 0) + 1
-            f_bucket[g][st] += 1
-            s_bucket[g][st] += 1
+            fb[g][st] += 1
 
         if r["L1"]["status"] == "fail":
             l1_crashes.append({"id": r["id"], "outcome": r["L1"].get("outcome"), "detail": r["L1"].get("detail", "")})
-        elif r["L1"].get("outcome") == "rejected":
-            det = r["L1"].get("detail", "")
-            tag = det.split(":", 1)[0][:48] if det else "unknown"
-            l1_reject_reasons[tag] += 1
 
-        if r["L4"]["status"] == "fail":
-            codes = r["L4"].get("codes") or [r["L4"].get("outcome", "fail")]
-            for c in codes:
-                l4_error_codes[c] += 1
-                if c not in l4_samples:
-                    l4_samples[c] = {"id": r["id"], "format": fmt, "origin": r["L4"].get("origin", ""), "detail": r["L4"].get("detail", "")}
+        le = r["L4_export"]
+        if le["status"] == "fail":
+            fc = le.get("first_code") or "fail"
+            first_codes[fc] += 1
+            if fc not in code_samples:
+                code_samples[fc] = {"id": r["id"], "format": fmt, "detail": le.get("detail", "")}
+            for c in le.get("all_codes") or []:
+                diag_codes[c] += 1
+        elif le["status"] == "upstream_limit":
+            upstream_items.append({"id": r["id"], "gate": "L4_export", "code": le.get("first_code", "")})
 
-        if r["L5"]["status"] == "fail":
-            key = f"{r['L5'].get('stage', '?')}:{r['L5'].get('outcome', '?')}"
-            l5_fail_reasons[key] += 1
-            if key not in l5_samples:
-                l5_samples[key] = {"id": r["id"], "format": fmt, "detail": r["L5"].get("detail", "")}
+        if r["L5"]["status"] == "upstream_limit":
+            upstream_items.append({"id": r["id"], "gate": "L5", "code": r["L5"].get("outcome", "")})
+
+        if r.get("export_regressed_vs_raw"):
+            export_regressions.append({
+                "id": r["id"],
+                "raw_stage": r["L4_raw"].get("stage", ""),
+                "export_stage": r["L4_export"].get("stage", ""),
+                "export_code": r["L4_export"].get("first_code", ""),
+            })
 
         for stage, val in r["timings_ms"].items():
             timings[stage].append(val)
-
-    def _serialize_buckets(d: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
-        out: Dict[str, Any] = {}
-        for k in sorted(d):
-            v = d[k]
-            out[k] = {
-                "files": v["files"],
-                "bytes": v["bytes"],
-                **{g: dict(sorted(v[g].items())) for g in gates},
-            }
-        return out
 
     perf_stages: Dict[str, Dict[str, float]] = {}
     for stage, vals in sorted(timings.items()):
@@ -535,34 +647,77 @@ def aggregate(
     )[:20]
 
     total_bytes = sum(r["size_bytes"] for r in results)
-    return {
-        "schema_version": 1,
+    report = {
+        "schema_version": 2,
         "meta": {
             **meta,
             "total_files": len(results),
             "total_bytes": total_bytes,
+            "total_timeouts": total_timeouts,
             "wall_time_s": round(wall_s, 2),
             "throughput_files_per_s": round(len(results) / wall_s, 2) if wall_s > 0 else 0.0,
             "throughput_mb_per_s": round((total_bytes / 1024 / 1024) / wall_s, 2) if wall_s > 0 else 0.0,
             "peak_child_rss_mb": round(peak_rss_kib / 1024.0, 2),
         },
         "summary": {g: dict(sorted(v.items())) for g, v in overall.items()},
-        "l1_crashes": l1_crashes[:50],
+        "funnel": dict(sorted(funnel.items())),
         "l1_crash_count": len(l1_crashes),
-        "l1_imported": sum(1 for r in results if r["L1"].get("outcome") == "imported"),
-        "l1_rejected": sum(1 for r in results if r["L1"].get("outcome") == "rejected"),
-        "l1_top_reject_reasons": l1_reject_reasons.most_common(15),
-        "l4_top_error_codes": l4_error_codes.most_common(20),
-        "l4_error_samples": l4_samples,
-        "l5_top_failures": l5_fail_reasons.most_common(15),
-        "l5_failure_samples": l5_samples,
-        "by_format": _serialize_buckets(by_format),
-        "by_source": _serialize_buckets(by_source),
+        "l1_crashes": l1_crashes[:50],
+        "export_regressed_vs_raw_count": len(export_regressions),
+        "export_regressed_vs_raw": export_regressions[:30],
+        "upstream_limit_count": len(upstream_items),
+        "upstream_limit_samples": upstream_items[:40],
+        "l4_export_first_blocking_codes": first_codes.most_common(20),
+        "l4_export_diag_code_occurrences": diag_codes.most_common(15),
+        "l4_export_code_samples": code_samples,
+        "by_format": {
+            k: {
+                "files": v["files"],
+                "bytes": v["bytes"],
+                "funnel": dict(sorted(v["funnel"].items())),
+                **{g: dict(sorted(v[g].items())) for g in gates},
+            }
+            for k, v in sorted(by_format.items())
+        },
         "performance": {
             "stages": perf_stages,
             "slowest_20": slowest,
         },
     }
+
+    matrix = {
+        "schema_version": 1,
+        "corpus_ref": meta["corpus_ref"],
+        "ironplc_version": meta["ironplc_version"],
+        "files": {
+            r["id"]: {
+                "funnel_stage": r["funnel_stage"],
+                "L3": r["L3"]["status"],
+                "L5": r["L5"]["status"],
+            }
+            for r in sorted(results, key=lambda x: x["id"])
+        },
+    }
+    return report, matrix
+
+
+def compare_matrix(old_path: Path, new_matrix: Dict[str, Any]) -> List[str]:
+    old = json.loads(old_path.read_text(encoding="utf-8"))
+    old_files = old.get("files", {})
+    new_files = new_matrix.get("files", {})
+    regressions: List[str] = []
+    for fid, ov in sorted(old_files.items()):
+        nv = new_files.get(fid)
+        if not nv:
+            regressions.append(f"{fid}: missing from new run")
+            continue
+        if STAGE_RANK.get(nv["funnel_stage"], -1) < STAGE_RANK.get(ov["funnel_stage"], -1):
+            regressions.append(f"{fid}: funnel {ov['funnel_stage']} -> {nv['funnel_stage']}")
+        if ov["L3"] == "pass" and nv["L3"] != "pass":
+            regressions.append(f"{fid}: L3 pass -> {nv['L3']}")
+        if ov["L5"] == "pass" and nv["L5"] != "pass":
+            regressions.append(f"{fid}: L5 pass -> {nv['L5']}")
+    return regressions
 
 
 def write_markdown_reports(report: Dict[str, Any], out_dir: Path) -> None:
@@ -570,80 +725,78 @@ def write_markdown_reports(report: Dict[str, Any], out_dir: Path) -> None:
     s = report["summary"]
 
     q_lines = [
-        "# Quality Report — maiyulao-plc Scale Stress Test",
+        "# Quality Report v2 — maiyulao-plc Scale Stress Test",
         "",
         f"- **Corpus**: `{m['corpus_label']}` (pinned `{m['corpus_ref']}`)",
         f"- **Files tested**: **{m['total_files']}** ({m['total_bytes'] / 1024 / 1024:.2f} MiB)",
-        f"- **CLI**: `{m['cli_label']}` | `js-vm`: `{m['js_vm']}` | `ironplcc`: `{m['ironplc_version']}`",
-        f"- **L1 Hard Safety**: **{report['l1_crash_count']} crashes/panics/timeouts** ({report['l1_imported']} imported, {report['l1_rejected']} cleanly rejected)",
+        f"- **Toolchain**: `{m['cli_label']}` | `js-vm`: `{m['js_vm']}` | `ironplcc`: `{m['ironplc_version']}`",
+        f"- **G0 Hard Safety**: **{report['l1_crash_count']} crashes**, **{m['total_timeouts']} timeouts**, **`export_regressed_vs_raw` = {report['export_regressed_vs_raw_count']}**",
+        f"- **Upstream Limits (pinned, neither pass nor product fail)**: **{report['upstream_limit_count']}** items",
         "",
-        "## Overall L1–L5 Summary",
+        "## Single Deepest-Stage Funnel (per file, sum = total files)",
         "",
-        "| Gate | Status Breakdown |",
-        "|---|---|",
+        "| Stage | Files |",
+        "|---|---:|",
     ]
-    for g in ("L1", "L2", "L3", "L4", "L5"):
-        desc = ", ".join(f"`{k}={v}`" for k, v in s[g].items()) or "—"
-        q_lines.append(f"| **{g}** | {desc} |")
+    for st, cnt in report["funnel"].items():
+        q_lines.append(f"| `{st}` | {cnt} |")
 
     q_lines.extend([
         "",
+        "## Separated Gate Summary (`L4_raw` reference vs `L4_export` product)",
+        "",
+        "| Gate | Role | Status Breakdown |",
+        "|---|---|---|",
+        f"| **L1** | hard safety | {', '.join(f'`{k}={v}`' for k, v in s['L1'].items())} |",
+        f"| **L2** | ledger conservation | {', '.join(f'`{k}={v}`' for k, v in s['L2'].items())} |",
+        f"| **L3** | XML roundtrip | {', '.join(f'`{k}={v}`' for k, v in s['L3'].items())} |",
+        f"| **L4_raw** | reference only (raw ST/SCL) | {', '.join(f'`{k}={v}`' for k, v in s['L4_raw'].items())} |",
+        f"| **L4_export** | **product metric** (all imported -> export-st) | {', '.join(f'`{k}={v}`' for k, v in s['L4_export'].items())} |",
+        f"| **L5** | self-consistency (decompile -> js-vm) | {', '.join(f'`{k}={v}`' for k, v in s['L5'].items())} |",
+        "",
         "## By Format Breakdown",
         "",
-        "| Format | Files | L1 (pass/fail) | L2 (pass/fail) | L3 (pass/fail) | L4 (pass/chk/fail) | L5 (pass/fail/no_vm) |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Format | Files | L3 (pass/fail) | L4_raw (pass/chk/fail/up) | L4_export (pass/chk/fail/up) | L5 (pass/fail/up) |",
+        "|---|---:|---:|---:|---:|---:|",
     ])
     for fmt, b in report["by_format"].items():
         q_lines.append(
             f"| `{fmt}` | {b['files']} "
-            f"| {b['L1'].get('pass',0)}/{b['L1'].get('fail',0)} "
-            f"| {b['L2'].get('pass',0)}/{b['L2'].get('fail',0)} "
             f"| {b['L3'].get('pass',0)}/{b['L3'].get('fail',0)} "
-            f"| {b['L4'].get('pass',0)}/{b['L4'].get('checked_no_program',0)}/{b['L4'].get('fail',0)} "
-            f"| {b['L5'].get('pass',0)}/{b['L5'].get('fail',0)}/{b['L5'].get('decompiled_no_js_vm',0)} |"
+            f"| {b['L4_raw'].get('pass',0)}/{b['L4_raw'].get('checked_no_program',0)}/{b['L4_raw'].get('fail',0)}/{b['L4_raw'].get('upstream_limit',0)} "
+            f"| {b['L4_export'].get('pass',0)}/{b['L4_export'].get('checked_no_program',0)}/{b['L4_export'].get('fail',0)}/{b['L4_export'].get('upstream_limit',0)} "
+            f"| {b['L5'].get('pass',0)}/{b['L5'].get('fail',0)}/{b['L5'].get('upstream_limit',0)} |"
         )
 
-    if report["l1_crashes"]:
-        q_lines.extend(["", "## L1 Crashes / Panics / Timeouts (Top 20)", ""])
-        for c in report["l1_crashes"][:20]:
-            q_lines.append(f"- `{c['id']}` (`{c['outcome']}`): {c['detail']}")
+    if report["export_regressed_vs_raw"]:
+        q_lines.extend(["", "## Export Regressed Behind Raw (`export < raw`, Top 20)", ""])
+        for row in report["export_regressed_vs_raw"][:20]:
+            q_lines.append(f"- `{row['id']}`: raw=`{row['raw_stage']}` -> export=`{row['export_stage']}` (`{row['export_code']}`)")
 
-    if report["l4_top_error_codes"]:
+    if report["l4_export_first_blocking_codes"]:
         q_lines.extend([
             "",
-            "## L4 IronPLC Failure Taxonomy (Top 15)",
+            "## L4_export First Blocking Error Per File (sum = failed files)",
             "",
-            "| Code / Outcome | Count | Example File | Detail |",
+            "| First Code | Files | Example | Detail |",
             "|---|---:|---|---|",
         ])
-        for code, cnt in report["l4_top_error_codes"][:15]:
-            smp = report["l4_error_samples"].get(code, {})
-            det = smp.get("detail", "").replace("|", "/").replace("\n", " ")[:140]
+        for code, cnt in report["l4_export_first_blocking_codes"][:15]:
+            smp = report["l4_export_code_samples"].get(code, {})
+            det = smp.get("detail", "").replace("|", "/").replace("\n", " ")[:130]
             q_lines.append(f"| `{code}` | {cnt} | `{smp.get('id', '')}` | {det} |")
-
-    if report["l5_top_failures"]:
-        q_lines.extend([
-            "",
-            "## L5 Decompile -> JS VM Failure Taxonomy",
-            "",
-            "| Stage:Outcome | Count | Example File | Detail |",
-            "|---|---:|---|---|",
-        ])
-        for key, cnt in report["l5_top_failures"][:15]:
-            smp = report["l5_failure_samples"].get(key, {})
-            det = smp.get("detail", "").replace("|", "/").replace("\n", " ")[:140]
-            q_lines.append(f"| `{key}` | {cnt} | `{smp.get('id', '')}` | {det} |")
 
     (out_dir / "quality-report.md").write_text("\n".join(q_lines) + "\n", encoding="utf-8")
 
     p_lines = [
-        "# Performance Report — maiyulao-plc Scale Stress Test",
+        "# Performance Report v2 — maiyulao-plc Scale Stress Test",
         "",
         f"- **Corpus**: `{m['corpus_label']}` ({m['total_files']} files, {m['total_bytes'] / 1024 / 1024:.2f} MiB)",
         f"- **Workers**: `{m['workers']}`",
         f"- **Total Wall Time**: **{m['wall_time_s']} s**",
         f"- **End-to-End Throughput**: **{m['throughput_files_per_s']} files/s** ({m['throughput_mb_per_s']} MiB/s)",
-        f"- **Peak Child RSS**: **{m['peak_child_rss_mb']} MiB**",
+        f"- **Peak Child RSS**: **{m['peak_child_rss_mb']} MiB** (blocking threshold: 256 MiB)",
+        f"- **Timeouts**: **{m['total_timeouts']}** (blocking threshold: > 0)",
         "",
         "## Per-Stage Latency (ms)",
         "",
@@ -654,25 +807,15 @@ def write_markdown_reports(report: Dict[str, Any], out_dir: Path) -> None:
         p_lines.append(
             f"| `{st}` | {row['count']} | {row['sum_ms'] / 1000.0:.2f} | {row['mean_ms']} | {row['p50_ms']} | {row['p95_ms']} | {row['p99_ms']} | {row['max_ms']} |"
         )
-
-    p_lines.extend([
-        "",
-        "## Slowest 20 Files",
-        "",
-        "| File | Format | Size (KiB) | Total (ms) | Breakdown |",
-        "|---|---|---:|---:|---|",
-    ])
+    p_lines.extend(["", "## Slowest 20 Files", "", "| File | Format | Size (KiB) | Total (ms) | Breakdown |", "|---|---|---:|---:|---|"])
     for row in report["performance"]["slowest_20"]:
         bd = ", ".join(f"{k}={v}ms" for k, v in sorted(row["timings_ms"].items()))
-        p_lines.append(
-            f"| `{row['id']}` | `{row['format']}` | {row['size_bytes'] / 1024:.1f} | {row['total_ms']} | {bd} |"
-        )
-
+        p_lines.append(f"| `{row['id']}` | `{row['format']}` | {row['size_bytes'] / 1024:.1f} | {row['total_ms']} | {bd} |")
     (out_dir / "performance-report.md").write_text("\n".join(p_lines) + "\n", encoding="utf-8")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Scale stress benchmark for maiyulao-plc.")
+    ap = argparse.ArgumentParser(description="Scale stress benchmark v2 for maiyulao-plc.")
     ap.add_argument("--cli", type=Path, required=True)
     ap.add_argument("--corpus-dir", type=Path, required=True)
     ap.add_argument("--corpus-label", default="maiyulao-plc-corpus")
@@ -684,7 +827,10 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=30.0)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--save-matrix", type=Path, default=None)
+    ap.add_argument("--compare-matrix", type=Path, default=None)
     ap.add_argument("--fail-on-l1-crash", action="store_true")
+    ap.add_argument("--max-rss-mb", type=float, default=256.0)
     args = ap.parse_args()
 
     cli = args.cli.resolve()
@@ -713,10 +859,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="plc-stress-") as td:
         tmp_root = Path(td)
         js_vm = probe_js_vm(cli, tmp_root)
-        print(
-            f"[stress] starting: files={len(entries)}, workers={args.workers}, js_vm={js_vm}, ironplcc={ironplc_ver}",
-            flush=True,
-        )
+        print(f"[stress] starting v2: files={len(entries)}, workers={args.workers}, js_vm={js_vm}, ironplcc={ironplc_ver}", flush=True)
         t_start = time.perf_counter()
         counter = [0]
         lock = threading.Lock()
@@ -724,17 +867,8 @@ def main() -> int:
             results = list(
                 ex.map(
                     lambda e: evaluate_one(
-                        e,
-                        cli,
-                        ironplcc,
-                        ironplcvm,
-                        args.ironplc_profile,
-                        js_vm,
-                        args.timeout,
-                        tmp_root,
-                        counter,
-                        lock,
-                        len(entries),
+                        e, cli, ironplcc, ironplcvm, args.ironplc_profile,
+                        js_vm, args.timeout, tmp_root, counter, lock, len(entries),
                     ),
                     entries,
                 )
@@ -752,20 +886,36 @@ def main() -> int:
         "timeout_s": args.timeout,
         "ironplc_profile": args.ironplc_profile,
     }
-    report = aggregate(results, wall_s, peak_rss_kib, meta)
-    (args.out_dir / "stress-report.json").write_text(
-        json.dumps(report, sort_keys=True, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    report, matrix = aggregate(results, wall_s, peak_rss_kib, meta)
+    (args.out_dir / "stress-report.json").write_text(json.dumps(report, sort_keys=True, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     write_markdown_reports(report, args.out_dir)
+    if args.save_matrix:
+        args.save_matrix.parent.mkdir(parents=True, exist_ok=True)
+        args.save_matrix.write_text(json.dumps(matrix, sort_keys=True, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    exit_code = 0
+    if args.compare_matrix:
+        regs = compare_matrix(args.compare_matrix, matrix)
+        if regs:
+            print(f"[stress] RATCHET REGRESSIONS ({len(regs)}):", file=sys.stderr)
+            for line in regs[:30]:
+                print(f"  - {line}", file=sys.stderr)
+            exit_code = 1
+
+    if report["meta"]["peak_child_rss_mb"] > args.max_rss_mb:
+        print(f"[stress] RSS threshold exceeded: {report['meta']['peak_child_rss_mb']} > {args.max_rss_mb} MiB", file=sys.stderr)
+        exit_code = 1
+    if args.fail_on_l1_crash and (report["l1_crash_count"] > 0 or report["meta"]["total_timeouts"] > 0):
+        exit_code = 1
+
     print(
-        f"[stress] DONE in {wall_s:.2f}s ({report['meta']['throughput_files_per_s']} files/s): "
-        f"L1 crashes={report['l1_crash_count']}, summary={report['summary']}",
+        f"[stress] DONE v2 in {wall_s:.2f}s ({report['meta']['throughput_files_per_s']} files/s): "
+        f"L1 crashes={report['l1_crash_count']}, timeouts={report['meta']['total_timeouts']}, "
+        f"export_regressed_vs_raw={report['export_regressed_vs_raw_count']}, "
+        f"funnel={report['funnel']}, L3={report['summary']['L3']}, L5={report['summary']['L5']}",
         flush=True,
     )
-    if args.fail_on_l1_crash and report["l1_crash_count"] > 0:
-        return 1
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

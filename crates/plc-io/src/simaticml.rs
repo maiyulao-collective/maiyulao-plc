@@ -390,7 +390,7 @@ fn import_block(block: Node<'_, '_>, kind: PouKind, project: &mut Project) {
         }
         (
             PouLanguage::St,
-            PouBody::StructuredText(scl_parts.join("\n")),
+            PouBody::StructuredText(scl_parts.join("\n").trim().to_string()),
         )
     };
 

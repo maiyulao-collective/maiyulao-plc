@@ -242,33 +242,27 @@ fn leading_pou_closer(src: &str) -> Option<&'static str> {
     None
 }
 
-/// Check whether the last non-trivia token in `src` equals `closer`.
-fn ends_with_pou_closer(src: &str, closer: &str) -> bool {
-    let mut s = src.trim_end();
-    loop {
-        if let Some(idx) = s.rfind("(*") {
-            if s.ends_with("*)") && idx < s.len() - 2 {
-                s = s[..idx].trim_end();
-                continue;
+/// Check whether `src` already contains `closer` as a standalone keyword (case-insensitive),
+/// handling files that follow `END_PROGRAM` with `CONFIGURATION ... END_CONFIGURATION`.
+fn contains_pou_closer(src: &str, closer: &str) -> bool {
+    let bytes = src.as_bytes();
+    let target = closer.as_bytes();
+    if bytes.len() < target.len() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0usize;
+    while i + target.len() <= bytes.len() {
+        if bytes[i..i + target.len()].eq_ignore_ascii_case(target) {
+            let before_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let after_ok = i + target.len() == bytes.len() || !is_ident(bytes[i + target.len()]);
+            if before_ok && after_ok {
+                return true;
             }
         }
-        break;
+        i += 1;
     }
-    if s.len() < closer.len() {
-        return false;
-    }
-    let start = s.len() - closer.len();
-    if !s.is_char_boundary(start) {
-        return false;
-    }
-    let tail = &s[start..];
-    if !tail.eq_ignore_ascii_case(closer) {
-        return false;
-    }
-    s[..start]
-        .chars()
-        .next_back()
-        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+    false
 }
 
 fn count_blocks(node: &LdNode) -> usize {
@@ -494,7 +488,7 @@ fn export_pou(
             if !src.is_empty() && !src.ends_with('\n') {
                 out.push('\n');
             }
-            if !ends_with_pou_closer(src, closer) {
+            if !contains_pou_closer(src, closer) {
                 let _ = writeln!(out, "{closer}");
             }
             return;

@@ -28,8 +28,8 @@ use crate::plcopen_graph::{
 use crate::xml_out::{Attrs, XmlOut};
 use crate::IoError;
 use plc_ir::{
-    ConversionWarning, FbdGraph, FbdNodeKind, Pou, PouBody, PouKind, Project, SfcChart, Tag,
-    VarScope,
+    ConversionWarning, FbdGraph, FbdNodeKind, Pou, PouBody, PouKind, PouLanguage, Project,
+    SfcChart, Tag, VarScope,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -275,7 +275,14 @@ fn write_pou(
         }
         PouBody::Fbd(graph) => write_fbd(out, graph, &path, warnings)?,
         PouBody::Sfc(chart) => write_sfc(out, chart, &path, warnings)?,
-        PouBody::Empty => {}
+        PouBody::Empty => match pou.language {
+            PouLanguage::St => out.xhtml("ST", &[], "")?,
+            PouLanguage::Il => out.xhtml("IL", &[], "")?,
+            PouLanguage::Ld => out.empty("LD", &[])?,
+            PouLanguage::Fbd => out.empty("FBD", &[])?,
+            PouLanguage::Sfc => out.empty("SFC", &[])?,
+            PouLanguage::Unknown => {}
+        },
     }
     out.end("body")?;
     out.end("pou")
