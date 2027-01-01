@@ -43,7 +43,7 @@ env:
   IRONPLC_SHA256: bea3c5e4675bfe2eb9ee13764dcdfc92711a674dfe231249504aad6076f5d48b
   # 独立只读外部裁判仓（Wave 2 物理隔离，钉死 40 位 commit SHA）。
   ORACLE_REPO: "maiyulao-collective/maiyulao-plc-oracle"
-  ORACLE_SHA: "a15500f6f675b453e9686de6f6287c3f362221e8"
+  ORACLE_SHA: "93f4f05b5ccc43ef2e98c3b430fc2430b3f80de4"
 
 jobs:
   gates:
@@ -271,7 +271,7 @@ jobs:
           s = r["charter_coverage"]["summary"]
           print("\n### Assurance oracle (`maiyulao-plc-oracle`)")
           print(f"- ironplc_available: `{r['differential']['available']}`, vendor_ide_tested: `{r['vendor_ide_tested']}`")
-          print(f"- summary: pass={s['pass']}, fail={s['fail']}, unavailable={s['unavailable']}, total={s['total']}")
+          print(f"- summary: pass={s['pass']}, fail={s['fail']}, known_divergence={s.get('known_divergence', 0)}, unavailable={s['unavailable']}, total={s['total']}")
           print("\n| suite | id | status | clause | detail |\n|---|---|---|---|---|")
           for suite in ("metamorphic", "differential"):
               for row in r[suite]["cases"]:
