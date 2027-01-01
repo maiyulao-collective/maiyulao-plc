@@ -1,10 +1,30 @@
-//! Headless Boolean Ladder evaluator, multi-scan stimulus scenario runner,
-//! deterministic IEC 61131-3 Structured Text exporter, and optional external
-//! IronPLC CLI adapter.
+//! Headless Ladder evaluator, deterministic multi-scan scenario runner with a
+//! virtual clock, stateful IEC 61131-3 standard function blocks (`TON`, `TOF`,
+//! `TP`, `CTU`, `CTD`, `RS`, `SR`, `R_TRIG`, `F_TRIG`), closed-loop plant
+//! coupling (`plant_rules`), deterministic IEC 61131-3 Structured Text exporter,
+//! and optional external IronPLC CLI adapters.
 //!
 //! Never fakes readiness: [`probe_ironplc`] checks the real filesystem/PATH and
-//! executes `--version` when present, and [`verify_st_with_ironplc`] reports
-//! `available: false` instead of pretending a compiler check passed.
+//! executes `--version` when present, [`verify_st_with_ironplc`] reports
+//! `available: false` instead of pretending a compiler check passed, and
+//! [`run_st_with_ironplc`] only reports output that `ironplcc compile` and
+//! `ironplcvm run` really produced.
+
+mod fb;
+mod ironplc_vm;
+mod plant;
+
+pub use fb::{
+    parse_bool_literal, parse_int_literal, parse_time_ms, FbInputs, FbInstance, FbKind,
+    COUNTER_MAX, COUNTER_MIN, DEFAULT_DT_MS,
+};
+pub use ironplc_vm::{
+    parse_dump_vars, run_st_with_ironplc, IronPlcRunOptions, IronPlcRunResult, ProcessOutcome,
+};
+pub use plant::PlantRule;
+
+use fb::{unsupported_reason, FbRuntime};
+use plant::Plant;
 
 use plc_ir::{
     base_tag_name, CoilKind, ContactKind, ConversionWarning, DataTypeDef, LdNode, Pou, PouBody,
@@ -91,15 +111,16 @@ pub fn probe_ironplc() -> IronPlcProbe {
 
 /// Evaluate one Boolean Ladder rung for a single scan cycle.
 ///
-/// Updates coil outputs in `state` in left-to-right rung order. Function blocks
-/// pass through power flow without side effects in this lightweight evaluator;
-/// use IronPLC VM for full IEC 61131-3 ST/timer/counter execution.
+/// Updates coil outputs in `state` in left-to-right rung order. This stateless
+/// helper has no cross-scan memory, so function blocks pass power through
+/// without side effects; use [`LdSimulator`] / [`run_ld_scenario`] for stateful
+/// timers, counters and bistables.
 ///
 /// Edge contacts have no cross-scan memory here (`RisingEdge` behaves like
 /// `XIC`, `FallingEdge` like `XIO`); use [`eval_rung_bool_with_edges`] for real
 /// edge detection.
 pub fn eval_rung_bool(rung: &Rung, state: &mut BTreeMap<String, bool>) -> bool {
-    eval_node(&rung.root, true, state, None)
+    eval_node(&rung.root, true, state, None, None)
 }
 
 /// Evaluate one Boolean Ladder rung with real cross-scan edge memory.
@@ -113,7 +134,7 @@ pub fn eval_rung_bool_with_edges(
     state: &mut BTreeMap<String, bool>,
     prev_tags: &BTreeMap<String, bool>,
 ) -> bool {
-    eval_node(&rung.root, true, state, Some(prev_tags))
+    eval_node(&rung.root, true, state, Some(prev_tags), None)
 }
 
 fn eval_node(
@@ -121,13 +142,14 @@ fn eval_node(
     power_in: bool,
     state: &mut BTreeMap<String, bool>,
     prev: Option<&BTreeMap<String, bool>>,
+    mut rt: Option<&mut FbRuntime>,
 ) -> bool {
     match node {
         LdNode::Empty => power_in,
         LdNode::Series { items } => {
             let mut power = power_in;
             for item in items {
-                power = eval_node(item, power, state, prev);
+                power = eval_node(item, power, state, prev, rt.as_deref_mut());
             }
             power
         }
@@ -137,7 +159,7 @@ fn eval_node(
             }
             let mut any_on = false;
             for br in branches {
-                if eval_node(br, power_in, state, prev) {
+                if eval_node(br, power_in, state, prev, rt.as_deref_mut()) {
                     any_on = true;
                 }
             }
@@ -184,7 +206,132 @@ fn eval_node(
             }
             power_in
         }
-        LdNode::Block { .. } => power_in,
+        LdNode::Block {
+            id,
+            name,
+            instance,
+            inputs,
+            outputs,
+        } => match rt {
+            Some(rt) => rt.call_block(
+                id,
+                name,
+                instance.as_deref(),
+                inputs,
+                outputs,
+                power_in,
+                state,
+            ),
+            None => power_in,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stateful scan engine
+// ---------------------------------------------------------------------------
+
+/// Stateful Ladder scan engine with a deterministic virtual clock.
+///
+/// Keeps the Boolean process image, the numeric image (`PV`/`PT` sources and
+/// `ET`/`CV` outputs), edge memory and every standard function block instance
+/// across scans. Each [`LdSimulator::scan`] advances virtual time by `dt_ms`
+/// before evaluating all rungs in order.
+///
+/// Named block instances publish their outputs as `<inst>.Q` (`<inst>.Q1` for
+/// `RS`/`SR`) in the Boolean image and `<inst>.ET` (ms) / `<inst>.CV` in the
+/// numeric image, so contacts such as `XIC(T1.Q)` and expectations can use them.
+#[derive(Debug, Clone)]
+pub struct LdSimulator<'a> {
+    rungs: &'a [Rung],
+    state: BTreeMap<String, bool>,
+    prev: BTreeMap<String, bool>,
+    rt: FbRuntime,
+    time_ms: u64,
+}
+
+impl<'a> LdSimulator<'a> {
+    /// Create an engine; `initial` is also the edge memory for the first scan.
+    pub fn new(
+        rungs: &'a [Rung],
+        initial: BTreeMap<String, bool>,
+        initial_values: BTreeMap<String, i64>,
+    ) -> Self {
+        Self {
+            rungs,
+            prev: initial.clone(),
+            state: initial,
+            rt: FbRuntime {
+                values: initial_values,
+                ..FbRuntime::default()
+            },
+            time_ms: 0,
+        }
+    }
+
+    /// Write a Boolean tag into the process image before the next scan.
+    pub fn set_input(&mut self, tag: impl Into<String>, value: bool) {
+        self.state.insert(tag.into(), value);
+    }
+
+    /// Write a numeric tag (e.g. a `PV`/`PT` source) before the next scan.
+    pub fn set_value(&mut self, tag: impl Into<String>, value: i64) {
+        self.rt.values.insert(tag.into(), value);
+    }
+
+    /// Execute one scan `dt_ms` milliseconds after the previous one.
+    pub fn scan(&mut self, dt_ms: u64) {
+        self.time_ms = self.time_ms.saturating_add(dt_ms);
+        self.rt.scan = self.rt.scan.saturating_add(1);
+        self.rt.dt_ms = dt_ms;
+        for rung in self.rungs {
+            eval_node(
+                &rung.root,
+                true,
+                &mut self.state,
+                Some(&self.prev),
+                Some(&mut self.rt),
+            );
+        }
+        self.prev = self.state.clone();
+    }
+
+    /// Boolean process image.
+    pub fn state(&self) -> &BTreeMap<String, bool> {
+        &self.state
+    }
+
+    /// Numeric process image.
+    pub fn values(&self) -> &BTreeMap<String, i64> {
+        &self.rt.values
+    }
+
+    /// Function block instances keyed by instance name (`#<id>` when anonymous).
+    pub fn fb_instances(&self) -> &BTreeMap<String, FbInstance> {
+        &self.rt.instances
+    }
+
+    /// Virtual time in ms since the engine started.
+    pub fn time_ms(&self) -> u64 {
+        self.time_ms
+    }
+
+    /// Number of scans executed so far.
+    pub fn scan_count(&self) -> u64 {
+        self.rt.scan
+    }
+
+    /// Deduplicated runtime notes (unresolved presets, unknown pins, ...).
+    pub fn runtime_warnings(&self) -> impl Iterator<Item = &String> {
+        self.rt.warnings.iter()
+    }
+
+    /// Plant feedback: written after a scan without becoming edge memory, so
+    /// the next scan sees it as a fresh input change.
+    fn apply_feedback(&mut self, writes: &BTreeMap<String, bool>) {
+        for (tag, value) in writes {
+            self.state.insert(tag.clone(), *value);
+        }
     }
 }
 
@@ -202,10 +349,23 @@ pub struct ScanStep {
     /// Tag values asserted after this scan has executed every rung.
     #[serde(default)]
     pub expect: BTreeMap<String, bool>,
+    /// Virtual time elapsed since the previous scan, overriding the scenario's
+    /// `dt_ms` for this scan only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dt_ms: Option<u64>,
+    /// Numeric tag values (e.g. `PV`/`PT` sources) written before this scan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_values: BTreeMap<String, i64>,
+    /// Numeric values asserted after this scan (`T1.ET` in ms, `C1.CV`, ...).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expect_values: BTreeMap<String, i64>,
 }
 
 /// Serializable multi-scan stimulus scenario for one Ladder POU.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Every field added after the original `{pou, initial, scans}` shape is
+/// optional, so older scenario JSON runs unchanged (with `dt_ms` = 100).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scenario {
     /// Name of the Ladder POU to execute.
     pub pou: String,
@@ -215,6 +375,16 @@ pub struct Scenario {
     /// Scan cycles in execution order.
     #[serde(default)]
     pub scans: Vec<ScanStep>,
+    /// Virtual scan period in ms for every scan without its own `dt_ms`
+    /// (default [`DEFAULT_DT_MS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dt_ms: Option<u64>,
+    /// Numeric tag values before the first scan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub initial_values: BTreeMap<String, i64>,
+    /// Deterministic closed-loop plant feedback applied after every scan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plant_rules: Vec<PlantRule>,
 }
 
 impl Scenario {
@@ -237,6 +407,17 @@ pub struct ScanMismatch {
     pub defined: bool,
 }
 
+/// One failed numeric expectation (`expect_values`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueMismatch {
+    /// 1-based scan number.
+    pub scan: usize,
+    pub tag: String,
+    pub expected: i64,
+    /// Observed value, `None` when the numeric tag was never written.
+    pub actual: Option<i64>,
+}
+
 /// Process image snapshot after one scan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanTrace {
@@ -245,6 +426,21 @@ pub struct ScanTrace {
     pub inputs: BTreeMap<String, bool>,
     pub state: BTreeMap<String, bool>,
     pub passed: bool,
+    /// Virtual time elapsed since the previous scan.
+    #[serde(default)]
+    pub dt_ms: u64,
+    /// Virtual time at this scan (sum of every `dt_ms` so far).
+    #[serde(default)]
+    pub time_ms: u64,
+    /// Numeric process image after this scan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, i64>,
+    /// Function block instances after this scan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fb_instances: BTreeMap<String, FbInstance>,
+    /// Plant feedback written after this scan (visible to the next scan).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plant_writes: BTreeMap<String, bool>,
 }
 
 /// Outcome of [`run_ld_scenario`].
@@ -256,6 +452,9 @@ pub struct ScenarioReport {
     /// First failing 1-based scan number, if any.
     pub failed_scan: Option<usize>,
     pub mismatches: Vec<ScanMismatch>,
+    /// Failed numeric expectations (`expect_values`).
+    #[serde(default)]
+    pub value_mismatches: Vec<ValueMismatch>,
     pub traces: Vec<ScanTrace>,
     /// Non-fatal notes (unknown expectation tags, pass-through blocks, ...).
     #[serde(default)]
@@ -291,12 +490,35 @@ fn count_blocks(node: &LdNode) -> usize {
     }
 }
 
+/// Collect `(type name, reason)` for every block the simulator cannot execute.
+fn collect_unsupported_blocks(node: &LdNode, out: &mut Vec<(String, String)>) {
+    match node {
+        LdNode::Series { items } => items
+            .iter()
+            .for_each(|i| collect_unsupported_blocks(i, out)),
+        LdNode::Parallel { branches } => branches
+            .iter()
+            .for_each(|b| collect_unsupported_blocks(b, out)),
+        LdNode::Block { name, inputs, .. } => {
+            if let Some(reason) = unsupported_reason(name, inputs) {
+                out.push((name.trim().to_string(), reason));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Execute a multi-scan stimulus scenario against one Ladder POU.
 ///
-/// Every scan: apply `inputs`, evaluate all rungs in order with real edge
-/// memory ([`eval_rung_bool_with_edges`]), check `expect`, then snapshot the
-/// process image as the edge memory for the next scan. All scans are executed
-/// even after a failure so the trace stays complete.
+/// Every scan: advance the virtual clock by the scan's `dt_ms` (scenario
+/// default, else [`DEFAULT_DT_MS`]), apply `inputs` / `input_values`, evaluate
+/// all rungs in order with real edge memory and stateful standard function
+/// blocks ([`LdSimulator`]), check `expect` / `expect_values`, snapshot the
+/// trace, then let `plant_rules` write their feedback for the next scan. All
+/// scans are executed even after a failure so the trace stays complete.
+///
+/// Unknown function blocks keep passing power through and are reported in
+/// `warnings`.
 pub fn run_ld_scenario(
     project: &Project,
     scenario: &Scenario,
@@ -320,20 +542,59 @@ pub fn run_ld_scenario(
     if scenario.scans.is_empty() {
         warnings.push("scenario has no scans; nothing was executed".to_string());
     }
-    let blocks: usize = rungs.iter().map(|r| count_blocks(&r.root)).sum();
-    if blocks > 0 {
+    let mut unsupported = Vec::new();
+    for r in rungs {
+        collect_unsupported_blocks(&r.root, &mut unsupported);
+    }
+    if !unsupported.is_empty() {
+        let names: BTreeSet<&str> = unsupported.iter().map(|(n, _)| n.as_str()).collect();
         warnings.push(format!(
-            "{blocks} function block(s) only pass power through in the Boolean evaluator; their outputs are not simulated"
+            "{} function block(s) only pass power through in the Boolean evaluator; their outputs are not simulated: {}",
+            unsupported.len(),
+            names.into_iter().collect::<Vec<_>>().join(", ")
         ));
+        let reasons: BTreeSet<&str> = unsupported.iter().map(|(_, r)| r.as_str()).collect();
+        for reason in reasons {
+            if reason.contains("positional") {
+                warnings.push(format!("not simulated: {reason}"));
+            }
+        }
     }
     let mut known = pou.collect_tag_refs().all();
     known.extend(scenario.initial.keys().filter_map(|k| base_tag_name(k)));
+    known.extend(
+        scenario
+            .initial_values
+            .keys()
+            .filter_map(|k| base_tag_name(k)),
+    );
     for step in &scenario.scans {
         known.extend(step.inputs.keys().filter_map(|k| base_tag_name(k)));
+        known.extend(step.input_values.keys().filter_map(|k| base_tag_name(k)));
+    }
+    for (idx, rule) in scenario.plant_rules.iter().enumerate() {
+        if !rule.is_valid() {
+            warnings.push(format!(
+                "{} has an empty 'when' or 'set' tag and is ignored",
+                rule.label(idx)
+            ));
+            continue;
+        }
+        known.extend(base_tag_name(&rule.set));
+    }
+    for (idx, rule) in scenario.plant_rules.iter().enumerate() {
+        if rule.is_valid() && !base_tag_name(&rule.when).is_some_and(|b| known.contains(&b)) {
+            warnings.push(format!(
+                "{} watches tag '{}' that is not referenced by POU '{}' nor set by the scenario",
+                rule.label(idx),
+                rule.when.trim(),
+                pou.name
+            ));
+        }
     }
     let mut unknown = BTreeSet::new();
     for step in &scenario.scans {
-        for tag in step.expect.keys() {
+        for tag in step.expect.keys().chain(step.expect_values.keys()) {
             let referenced = base_tag_name(tag).is_some_and(|b| known.contains(&b));
             if !referenced {
                 unknown.insert(tag.clone());
@@ -347,22 +608,30 @@ pub fn run_ld_scenario(
         ));
     }
 
-    let mut state = scenario.initial.clone();
-    let mut prev = state.clone();
+    let default_dt = scenario.dt_ms.unwrap_or(DEFAULT_DT_MS);
+    let mut sim = LdSimulator::new(
+        rungs,
+        scenario.initial.clone(),
+        scenario.initial_values.clone(),
+    );
+    let mut plant = Plant::new(&scenario.plant_rules);
     let mut mismatches = Vec::new();
+    let mut value_mismatches = Vec::new();
     let mut traces = Vec::with_capacity(scenario.scans.len());
     let mut failed_scan = None;
     for (idx, step) in scenario.scans.iter().enumerate() {
         let scan = idx + 1;
+        let dt_ms = step.dt_ms.unwrap_or(default_dt);
         for (tag, value) in &step.inputs {
-            state.insert(tag.clone(), *value);
+            sim.set_input(tag.clone(), *value);
         }
-        for rung in rungs {
-            eval_rung_bool_with_edges(rung, &mut state, &prev);
+        for (tag, value) in &step.input_values {
+            sim.set_value(tag.clone(), *value);
         }
+        sim.scan(dt_ms);
         let mut scan_ok = true;
         for (tag, expected) in &step.expect {
-            let current = state.get(tag).copied();
+            let current = sim.state().get(tag).copied();
             let actual = current.unwrap_or(false);
             if actual != *expected {
                 scan_ok = false;
@@ -375,24 +644,44 @@ pub fn run_ld_scenario(
                 });
             }
         }
+        for (tag, expected) in &step.expect_values {
+            let actual = sim.values().get(tag).copied();
+            if actual != Some(*expected) {
+                scan_ok = false;
+                value_mismatches.push(ValueMismatch {
+                    scan,
+                    tag: tag.clone(),
+                    expected: *expected,
+                    actual,
+                });
+            }
+        }
         if !scan_ok && failed_scan.is_none() {
             failed_scan = Some(scan);
         }
+        let plant_writes = plant.step(sim.state(), dt_ms);
         traces.push(ScanTrace {
             scan,
             inputs: step.inputs.clone(),
-            state: state.clone(),
+            state: sim.state().clone(),
             passed: scan_ok,
+            dt_ms,
+            time_ms: sim.time_ms(),
+            values: sim.values().clone(),
+            fb_instances: sim.fb_instances().clone(),
+            plant_writes: plant_writes.clone(),
         });
-        prev = state.clone();
+        sim.apply_feedback(&plant_writes);
     }
+    warnings.extend(sim.runtime_warnings().cloned());
 
     Ok(ScenarioReport {
         pou: pou.name.clone(),
         scan_count: scenario.scans.len(),
-        passed: mismatches.is_empty(),
+        passed: mismatches.is_empty() && value_mismatches.is_empty(),
         failed_scan,
         mismatches,
+        value_mismatches,
         traces,
         warnings,
     })
@@ -1265,12 +1554,12 @@ fn verify_st_with_probe(st_source: &str, probe: IronPlcProbe) -> IronPlcVerifyRe
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Temporary `.st` file removed on drop.
-struct TempStFile {
-    path: PathBuf,
+pub(crate) struct TempStFile {
+    pub(crate) path: PathBuf,
 }
 
 impl TempStFile {
-    fn create(contents: &str) -> std::io::Result<Self> {
+    pub(crate) fn create(contents: &str) -> std::io::Result<Self> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1296,6 +1585,9 @@ impl Drop for TempStFile {
         let _ = fs::remove_file(&self.path);
     }
 }
+
+#[cfg(test)]
+mod sim_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1380,6 +1672,7 @@ mod tests {
         ScanStep {
             inputs: inputs.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             expect: expect.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            ..ScanStep::default()
         }
     }
 
@@ -1685,6 +1978,7 @@ mod tests {
                 step(&[("Start", false)], &[("Motor", true)]),
                 step(&[("Stop", true)], &[("Motor", false)]),
             ],
+            ..Scenario::default()
         };
         let report = run_ld_scenario(&project, &scenario).unwrap();
         assert!(report.passed, "{report:?}");
@@ -1713,6 +2007,7 @@ mod tests {
                 step(&[("Btn", false)], &[("Pulse", false)]),
                 step(&[("Btn", true)], &[("Pulse", true)]),
             ],
+            ..Scenario::default()
         };
         let report = run_ld_scenario(&project, &scenario).unwrap();
         assert!(report.passed, "{report:?}");
@@ -1737,6 +2032,7 @@ mod tests {
                 step(&[("Btn", false)], &[("Released", true)]),
                 step(&[], &[("Released", false)]),
             ],
+            ..Scenario::default()
         };
         let report = run_ld_scenario(&project, &scenario).unwrap();
         assert!(report.passed, "{report:?}");
@@ -1784,6 +2080,7 @@ mod tests {
             pou: "Nope".into(),
             initial: BTreeMap::new(),
             scans: Vec::new(),
+            ..Scenario::default()
         };
         assert_eq!(
             run_ld_scenario(&project, &missing),
@@ -1793,6 +2090,7 @@ mod tests {
             pou: "Code".into(),
             initial: BTreeMap::new(),
             scans: Vec::new(),
+            ..Scenario::default()
         };
         assert!(matches!(
             run_ld_scenario(&project, &st),

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Headless Boolean LD evaluator, multi-scan scenario runner, IEC 61131-3 ST exporter and external IronPLC (v0.266.0+) CLI adapter."
+description = "Headless Ladder evaluator, deterministic multi-scan scenario runner with virtual clock, stateful IEC 61131-3 timers/counters/bistables, closed-loop plant rules, IEC 61131-3 ST exporter and external IronPLC (v0.266.0+) check/compile/run adapters."
 
 [dependencies]
 plc-ir.workspace = true
