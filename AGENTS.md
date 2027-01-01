@@ -2,7 +2,7 @@
 
 AI 驱动的无头 PLC 核心引擎（Rust，`AGPL-3.0-only`），面向 AI 提供 **JS/TS 编译/反编译 · 画图 / 看图 / 审图 / 格式转换 / 仿真桥接**。
 
-> **黄金手册（唯一架构准则）**：动代码前必须先读 [`docs/ARCHITECTURE_SPEC_V1.md`](docs/ARCHITECTURE_SPEC_V1.md)（v1.2，已冻结）。任何新增/修改不得违反其中的依赖矩阵、五条硬不变量和八条机械红线。
+> **黄金手册（唯一架构准则）**：动代码前必须先读 [`docs/ARCHITECTURE_SPEC_V1.md`](docs/ARCHITECTURE_SPEC_V1.md)（v1.2，已冻结）与 [`docs/OBSERVABILITY_AND_CI_SPEC_V1.md`](docs/OBSERVABILITY_AND_CI_SPEC_V1.md)（日志/追踪回放/CI 安全落地规范 v1.0）。任何新增/修改不得违反其中的依赖矩阵、五条硬不变量、八条机械红线与可观测性/CI 同步铁律。
 
 ## 架构铁律（与 `docs/ARCHITECTURE_SPEC_V1.md` 同步）
 
@@ -18,6 +18,11 @@ AI 驱动的无头 PLC 核心引擎（Rust，`AGPL-3.0-only`），面向 AI 提�
 5. **三通道输出与反伪协议**：渲染保持稳定 `node_id` 产出 `SVG` / `layout.json` / `.txt`（+ 可选 `PNG`），LD 走确定性电气轨线网格；外部 `ironplcc`/`ironplcvm`/`z3` 必须真实探测，严禁硬编码就绪。
 6. **安全与语料红线**：`unsafe_code = "deny"`；生产代码（非 `#[cfg(test)]`）禁裸 `.unwrap()`/`.expect()`；`OSCAT`（`EPL-2.0`）等外部语料仅测试期磁盘读取，严禁 `include_bytes!`。
 7. **2c/2g 开发机纪律**：云服务器仅做编辑、轻量校验和任务编排；Rust 全量编译与 `cargo clippy` / `cargo test` 放 GitHub Actions（或高配本地机）。
+8. **新功能必带三件套（日志 + 追踪 + CI，严禁落下）**：以后每加一个功能/子命令/MCP 工具/错误码/Crate，**同一个 PR 里必须同步补齐**，缺一项不得合入：
+   - **日志**：统一走 `plc-cli` 的结构化 `stderr`（或可选滚动文件）日志，**严禁往 `stdout` 写日志**（`stdio` MCP 下 `stdout` 只许走 JSON-RPC，禁用已废弃的 `notifications/message`）；带齐 `trace_id`/`tool`/`snapshot_id`/`dialect`/`error_code`/`duration_ms` 并脱敏截断（不打密钥/全文源码）。
+   - **追踪与回放**：同步补 `trace.step`（含 `cache_hit` 与 `FuelBudget` 实耗）与必要的 `trace.node` 节点血缘记录（保留/打包/改写/丢弃/告警），确保 `MAIYULAO_PLC_TRACE_JSONL` + `doctor --replay` 能追出全链路和 `node_events_suppressed_by_stage` 漏记计数；严守 G6，禁止往 `plc-ir` 引 `std::fs` / `std::time::Instant`。
+   - **CI 与门禁**：同步补单测与端到端测试（含 `js-vm` 相关功能的 `--features js-vm` 用例）；新增目录/Crate 必须同步更新 `ci.yml` 路径过滤；新增 `PlcErrorCode` 或 MCP 工具必须同步更新稳定性锁基线（只增不减）；新增第三方依赖或 Action 必须通过 `cargo deny` / `cargo audit` 且 Action 钉 40 位 commit SHA。
+   - **PR 自查清单**：交 PR 时必须明确逐条交代 ① 日志字段是否补齐 ② `trace.step`/`trace.node` 是否覆盖 ③ 对应测试/CI/稳定性锁/路径过滤是否同步更新。
 
 ## 目录分层
 
@@ -26,7 +31,7 @@ AI 驱动的无头 PLC 核心引擎（Rust，`AGPL-3.0-only`），面向 AI 提�
 - `crates/plc-render`：画图 + 看图（`L3 ViewIR`：LD 轨线 SVG + FBD/SFC Sugiyama SVG + `resvg` PNG + bbox JSON）
 - `crates/plc-lint`：审图（`PLC001`–`PLC018` + `petgraph` 拓扑/环检测 + Rung/变量级 Diff + SMT-LIB2）
 - `crates/plc-sim`：虚拟时钟闭环仿真 + 有状态 FB + 可选外部 `IronPLC` 适配器
-- `crates/plc-vm`（M11 规划）：`#[cfg(feature = "js-vm")]` 隔离 `qa-agent-vm` + `plc_eval` + 反编译器 `decompile()`
+- `crates/plc-vm`：`#[cfg(feature = "js-vm")]` 隔离 `qa-agent-vm` + `plc_eval` + 纯 Rust 反编译器 `decompile()`
 - `crates/plc-cli`：`maiyulao-plc` 无头 CLI + `rmcp` stdio MCP Server
 
 ## 本地验证命令
@@ -35,8 +40,9 @@ AI 驱动的无头 PLC 核心引擎（Rust，`AGPL-3.0-only`），面向 AI 提�
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-# M10 落地后必跑：
-# python3 scripts/ci/verify_architecture_gates.py
+python3 scripts/ci/verify_architecture_gates.py --strict-ratchet
+python3 corpus/fetch_corpus.py --verify-manifest
+python3 -m unittest discover -s corpus/tests -v
 ```
 
 > 若本地使用指定 rustup 工具链，前置 `RUSTUP_TOOLCHAIN=1.98.0`。
