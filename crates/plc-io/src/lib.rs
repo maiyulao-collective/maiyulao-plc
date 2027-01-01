@@ -831,9 +831,26 @@ pub fn import_structured_text(src: &str, fallback_name: &str) -> Result<Project,
                 fallback_name,
                 format!("iec61131 parser diagnostic: {err}"),
             ));
+            // Keep the POU kind the source declares: a FUNCTION_BLOCK that the
+            // parser rejects (e.g. on `T#3S`) must not be reported as a PROGRAM.
+            let (kind, name) = match twincat_decl::parse_st_pou_head(src) {
+                Some((kind, name)) => {
+                    let name = name.unwrap_or_else(|| fallback_name.to_string());
+                    (kind, name)
+                }
+                None => {
+                    project.warnings.push(ConversionWarning::warn(
+                        "ST_POU_KIND_DEFAULTED",
+                        fallback_name,
+                        "no leading PROGRAM / FUNCTION_BLOCK / FUNCTION keyword found after \
+                         comments and pragmas; POU kind defaulted to Program",
+                    ));
+                    (PouKind::Program, fallback_name.to_string())
+                }
+            };
             project.pous.push(Pou {
-                name: fallback_name.to_string(),
-                kind: PouKind::Program,
+                name,
+                kind,
                 language: PouLanguage::St,
                 return_type: None,
                 variables: Vec::new(),
