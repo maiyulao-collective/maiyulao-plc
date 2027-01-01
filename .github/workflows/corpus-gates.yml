@@ -21,12 +21,10 @@ on:
     branches: [main]
     paths:
       - "corpus/**"
-      - "scripts/oracle/**"
       - ".github/workflows/corpus-gates.yml"
   pull_request:
     paths:
       - "corpus/**"
-      - "scripts/oracle/**"
       - ".github/workflows/corpus-gates.yml"
 
 permissions:
@@ -43,6 +41,9 @@ env:
   # 钉死的 SHA-256（2027-01-01 实测下载核对，与 release 的 .sha256 资产一致）。
   # 两道校验：.sha256 资产必须等于此常量，tarball 实际哈希也必须等于此常量。
   IRONPLC_SHA256: bea3c5e4675bfe2eb9ee13764dcdfc92711a674dfe231249504aad6076f5d48b
+  # 独立只读外部裁判仓（Wave 2 物理隔离，钉死 40 位 commit SHA）。
+  ORACLE_REPO: "maiyulao-collective/maiyulao-plc-oracle"
+  ORACLE_SHA: "a15500f6f675b453e9686de6f6287c3f362221e8"
 
 jobs:
   gates:
@@ -234,15 +235,31 @@ jobs:
           print("baseline: no regression", rows)
           PY
 
+      - name: Checkout read-only oracle repo (pinned SHA, outside work tree)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          oracle_dir="$RUNNER_TEMP/plc-oracle"
+          rm -rf "$oracle_dir"
+          mkdir -p "$oracle_dir"
+          git -C "$oracle_dir" init -q
+          git -C "$oracle_dir" remote add origin "https://github.com/${ORACLE_REPO}.git"
+          git -C "$oracle_dir" fetch --depth 1 -q origin "$ORACLE_SHA"
+          git -C "$oracle_dir" checkout --detach -q FETCH_HEAD
+          got="$(git -C "$oracle_dir" rev-parse HEAD)"
+          test "$got" = "$ORACLE_SHA" || { echo "::error::oracle SHA mismatch ($got != $ORACLE_SHA)"; exit 1; }
+          echo "ORACLE_DIR=$oracle_dir" >> "$GITHUB_ENV"
+
       - name: Run black-box assurance oracle (differential + metamorphic)
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -uo pipefail
-          python3 -m unittest discover -s scripts/oracle/tests -v
+          python3 -m unittest discover -s "$ORACLE_DIR/tests" -v
           out="$RUNNER_TEMP/assurance-oracle-report.json"
           # Uses the pinned ironplcc + ironplcvm installed above; never fakes PASS when absent.
-          python3 scripts/oracle/plc_assurance_oracle.py \
+          python3 "$ORACLE_DIR/plc_assurance_oracle.py" \
             --cli target/release/maiyulao-plc \
             --require-ironplc \
             --out "$out"
@@ -252,7 +269,7 @@ jobs:
           import json, sys
           r = json.load(open(sys.argv[1], encoding="utf-8"))
           s = r["charter_coverage"]["summary"]
-          print("\n### Assurance oracle (`docs/ASSURANCE_CHARTER_V1.md`)")
+          print("\n### Assurance oracle (`maiyulao-plc-oracle`)")
           print(f"- ironplc_available: `{r['differential']['available']}`, vendor_ide_tested: `{r['vendor_ide_tested']}`")
           print(f"- summary: pass={s['pass']}, fail={s['fail']}, unavailable={s['unavailable']}, total={s['total']}")
           print("\n| suite | id | status | clause | detail |\n|---|---|---|---|---|")

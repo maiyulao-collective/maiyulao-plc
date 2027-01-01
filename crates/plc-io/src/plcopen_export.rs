@@ -5,8 +5,9 @@
 //!   `tempVars`, `localVars constant="true"`), with `returnType`,
 //!   `initialValue/simpleValue` and `documentation`.
 //! * **ST / IL**: the source text inside `<xhtml:p>`.
-//! * **LD**: the unwired element list (kept as before; the importer reports it
-//!   with `PLCOPEN_LD_NO_WIRES`). Blocks are not written and are reported.
+//! * **LD**: wired two-terminal graph (`leftPowerRail` → contacts/coils with
+//!   `connectionPointIn` / `connectionPointOut` → `rightPowerRail`; see
+//!   `plcopen_ld_export`). Blocks are not written yet and are reported.
 //! * **FBD**: `inVariable` / `outVariable` / `block` with
 //!   `inputVariables` / `outputVariables`, `connectionPointIn/connection`
 //!   (`refLocalId`, `formalParameter`). The explicit `NOT` blocks the importer
@@ -27,8 +28,8 @@ use crate::plcopen_graph::{
 use crate::xml_out::{Attrs, XmlOut};
 use crate::IoError;
 use plc_ir::{
-    CoilKind, ContactKind, ConversionWarning, FbdGraph, FbdNodeKind, LdNode, Pou, PouBody, PouKind,
-    Project, SfcChart, Tag, VarScope,
+    ConversionWarning, FbdGraph, FbdNodeKind, Pou, PouBody, PouKind, Project, SfcChart, Tag,
+    VarScope,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -83,7 +84,7 @@ impl XmlOut {
     }
 
     /// `<connectionPointIn>` holding one `<connection>` per source.
-    fn point_in(&mut self, sources: &[Source]) -> Result<(), IoError> {
+    pub(crate) fn point_in(&mut self, sources: &[Source]) -> Result<(), IoError> {
         if sources.is_empty() {
             return self.empty("connectionPointIn", &[]);
         }
@@ -104,9 +105,9 @@ impl XmlOut {
 
 /// One `<connection refLocalId=".." formalParameter=".."/>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Source {
-    local_id: usize,
-    formal: Option<String>,
+pub(crate) struct Source {
+    pub(crate) local_id: usize,
+    pub(crate) formal: Option<String>,
 }
 
 /// Export the project and return every lossy mapping as a warning.
@@ -270,12 +271,7 @@ fn write_pou(
         PouBody::StructuredText(src) => out.xhtml("ST", &[], src)?,
         PouBody::InstructionList(src) => out.xhtml("IL", &[], src)?,
         PouBody::Ladder(rungs) => {
-            out.start("LD", &[])?;
-            let mut next_id: usize = 1;
-            for rung in rungs {
-                write_ld_node(out, &rung.root, &mut next_id, &path, warnings)?;
-            }
-            out.end("LD")?;
+            crate::plcopen_ld_export::write_ld_rungs(out, rungs, &path, warnings)?;
         }
         PouBody::Fbd(graph) => write_fbd(out, graph, &path, warnings)?,
         PouBody::Sfc(chart) => write_sfc(out, chart, &path, warnings)?,
@@ -313,72 +309,6 @@ fn write_var(out: &mut Out, tag: &Tag) -> Result<(), IoError> {
         out.xhtml("documentation", &[], comment)?;
     }
     out.end("variable")
-}
-
-// ---------------------------------------------------------------------------
-// LD (unwired element list, unchanged layout)
-// ---------------------------------------------------------------------------
-
-fn write_ld_node(
-    out: &mut Out,
-    node: &LdNode,
-    next_id: &mut usize,
-    path: &str,
-    warnings: &mut Vec<ConversionWarning>,
-) -> Result<(), IoError> {
-    match node {
-        LdNode::Series { items } => {
-            for item in items {
-                write_ld_node(out, item, next_id, path, warnings)?;
-            }
-        }
-        LdNode::Parallel { branches } => {
-            for br in branches {
-                write_ld_node(out, br, next_id, path, warnings)?;
-            }
-        }
-        LdNode::Contact {
-            operand,
-            contact_kind,
-            ..
-        } => {
-            let id = next_id.to_string();
-            *next_id += 1;
-            let mut attrs = vec![("localId", id.as_str())];
-            match contact_kind {
-                ContactKind::Normal => {}
-                ContactKind::Negated => attrs.push(("negated", "true")),
-                ContactKind::RisingEdge => attrs.push(("edge", "rising")),
-                ContactKind::FallingEdge => attrs.push(("edge", "falling")),
-            }
-            out.start("contact", &attrs)?;
-            out.leaf("variable", &[], operand)?;
-            out.end("contact")?;
-        }
-        LdNode::Coil {
-            operand, coil_kind, ..
-        } => {
-            let id = next_id.to_string();
-            *next_id += 1;
-            let mut attrs = vec![("localId", id.as_str())];
-            match coil_kind {
-                CoilKind::Normal => {}
-                CoilKind::Negated => attrs.push(("negated", "true")),
-                CoilKind::Set => attrs.push(("storage", "set")),
-                CoilKind::Reset => attrs.push(("storage", "reset")),
-            }
-            out.start("coil", &attrs)?;
-            out.leaf("variable", &[], operand)?;
-            out.end("coil")?;
-        }
-        LdNode::Block { id, name, .. } => warnings.push(ConversionWarning::warn(
-            "PLCOPEN_EXPORT_LD_BLOCK_DROPPED",
-            path,
-            format!("LD block '{name}' (id={id}) is not written by the unwired LD exporter"),
-        )),
-        LdNode::Empty => {}
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

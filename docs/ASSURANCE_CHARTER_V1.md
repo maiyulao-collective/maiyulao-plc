@@ -33,15 +33,15 @@
                   │
                   ▼（只读隔离：裁判 AI 不读 main 源码与开发总结）
    ┌──────────────────────────────────────────────┐
-   │  Assurance Plane（外部裁判层）                │
-   │  Wave 1（已落地）：scripts/oracle/            │
+   │  Assurance Plane（已物理拆仓，Wave 2 就绪）   │
+   │    maiyulao-collective/maiyulao-plc-oracle   │
+   │    • 受保护主分支（ruleset `protect-oracle-main`）│
    │    • plc_assurance_oracle.py（纯黑盒 CLI）    │
+   │    • fixtures/  独立参考样例                  │
    │    • differential/  plc-sim vs ironplcvm     │
    │    • metamorphic/   MR1–MR5 域合法不变量      │
    │    • vendor_truth/  商业 IDE 实测回执模板     │
-   │  Wave 2（推荐拆分）：独立受保护只读仓          │
-   │    maiyulao-collective/maiyulao-plc-oracle   │
-   │    （业务 CI 按钉死 commit SHA 只读拉取）      │
+   │    （业务 CI 按钉死 40 位 ORACLE_SHA 只读拉取）│
    └──────────────────────────────────────────────┘
                   │
                   ▼（公开黑盒边界：CLI / XML / ST / 仿真 I/O）

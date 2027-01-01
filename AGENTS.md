@@ -66,6 +66,6 @@ python3 -m unittest discover -s corpus/tests -v
 | 依赖矩阵 / 八条红线 G1–G8 | `scripts/ci/verify_architecture_gates.py` |
 | 错误码 / MCP 工具只增不减锁 | `scripts/ci/verify_stability_locks.py` |
 | 反膨胀 G9–G12（行数 / 重复 / 契约卡 / 内联测试） | `scripts/ci/verify_bloat_gates.py` |
-| 外部黑盒裁判（`plc-sim` vs `ironplcvm` + MR1–MR5） | `scripts/oracle/plc_assurance_oracle.py` |
+| 外部黑盒裁判（`plc-sim` vs `ironplcvm` + MR1–MR5） | 独立受保护只读仓 `maiyulao-collective/maiyulao-plc-oracle`（CI 按 `ORACLE_SHA` 只读拉取） |
 
 规则：动 `crates/**` 或新增 crate 的 PR 必须本地跑 `python3 scripts/ci/verify_bloat_gates.py --strict-ratchet` 并通过（`.github/workflows/gc-audit.yml` 会复核，含 jscpd / cargo-machete）。新生产文件 ≤ 1200 行、新内联 `#[cfg(test)]` ≤ 400 行；冻结大文件只减不增，缩了就同 PR 下调 `scripts/ci/bloat_baseline.json`，**严禁上调基线**，超限请拆文件 / 把测试挪到 `tests/` 或 `*_tests.rs`；新增 crate 同 PR 补契约卡。

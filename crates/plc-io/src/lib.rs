@@ -38,6 +38,7 @@ pub mod cache;
 pub mod load;
 mod plcopen_export;
 mod plcopen_graph;
+mod plcopen_ld_export;
 pub mod simaticml;
 mod twincat_decl;
 pub mod vendor_export;
@@ -1468,10 +1469,10 @@ END_VAR]]></Declaration><Implementation><ST><![CDATA[F_Scale := INT_TO_REAL(nRaw
         let xml = export_plcopen_xml(&p).expect("export");
         let back = import_plcopen_xml(&xml, "fb").expect("import");
         assert_eq!(ladder(&back.pous[0])[0].to_canonical_text(), "OTL(Out)");
-        assert!(back
+        assert!(!back
             .warnings
             .iter()
-            .any(|w| w.code == "PLCOPEN_LD_NO_WIRES" && w.severity == plc_ir::Severity::Info));
+            .any(|w| w.code == "PLCOPEN_LD_NO_WIRES"));
     }
 
     #[test]
