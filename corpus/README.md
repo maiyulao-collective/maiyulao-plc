@@ -7,7 +7,8 @@ corpus/
 ├── .gitignore          # 忽略 data/ 与下载缓存（红线：外部语料绝不进 git）
 ├── MANIFEST.json       # 语料来源清单（唯一真相源）
 ├── fetch_corpus.py     # 纯标准库拉取/校验脚本
-├── tests/              # fetch_corpus.py 的离线单测（unittest）
+├── run_gates.py        # §8.2 五级门禁驱动（M13b）
+├── tests/              # fetch_corpus.py / run_gates.py 的离线单测（unittest）
 └── data/               # ← 仅本地存在，由 --download 生成，永不提交
     ├── LOCK.json       #   实际下载的 URL / SHA-256 / 大小 / 时间
     ├── .cache/         #   下载半成品（失败即删）
@@ -70,6 +71,25 @@ python3 -m unittest discover -s corpus/tests -v
 | **L5 反编译回放** | `工程 → decompile().code → plc_eval → 保存 → 再反编译`，比对 `semantic_fingerprint()` | `agents4plc-v2`、`openplc-examples` |
 
 每个源在清单 `gates` 字段里声明它参与哪几级。
+
+### 3.1 门禁驱动 `run_gates.py`（M13b）
+
+`corpus/run_gates.py`（纯标准库）驱动已构建的 `maiyulao-plc` CLI，对 `tests/fixtures/` 与 `corpus/data/`（按 `LOCK.json` 索引）逐文件跑五级门禁，输出确定性 JSON 报告（`sort_keys`、无时间戳/耗时、绝对路径清洗为 `<repo>` / `<tmp>` / `<input:…>`）。CI 由 `.github/workflows/corpus-gates.yml` 每周 + 手动 + `corpus/**` 变更触发，安装钉死哈希的 IronPLC v0.267.0，语料下载到 `$RUNNER_TEMP`（仓库之外），报告作为 artifact `corpus-gates-report` 落盘为基线。
+
+```bash
+cargo build --release --bin maiyulao-plc
+python3 corpus/run_gates.py --cli target/release/maiyulao-plc --ironplc-profile codesys --out report.json
+```
+
+| 门禁 | 当前口径（诚实状态） |
+|---|---|
+| L1 | `inspect` 结束即过：`imported`（退出 0）或 `rejected`（结构化错误）；`panic` / `timeout` / `oom` / `signal` / `unexpected_exit` 为硬失败 |
+| L2 | CLI 输出含 `LossyLedger` 字段才校验三桶守恒；当前 CLI 不输出 → `unsupported_by_cli` |
+| L3 | 仅 `.xml`：`convert --to plcopen` 再 `inspect`，比对 POU 投影；CLI 未暴露 `semantic_fingerprint()`，`method: inspect_projection` |
+| L4 | `ironplcc compile` + `ironplcvm run --scans N`；缺编译器 `unavailable`（`available: false`），缺 VM `compiled_vm_unavailable`，无 `PROGRAM` 的库源退回 `ironplcc check` → `checked_no_program`；`.TXT`/非 UTF-8 源暂存为 UTF-8 `.st` 副本（报告 `st_staging` 写明） |
+| L5 | 恒为 `pending_m12_decompiler`（M12 `decompile()` 未合入），绝不 PASS |
+
+退出码：`0` 硬门禁（L1）全过；`1` 硬门禁失败（`--strict` 时 L2/L3/L4 的 `fail` 也算）；`2` 参数/环境错误（如 CLI 二进制不存在）。
 
 ## 4. 许可隔离红线（不可协商）
 
