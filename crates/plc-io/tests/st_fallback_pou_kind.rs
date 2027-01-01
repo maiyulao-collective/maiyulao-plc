@@ -122,3 +122,56 @@ fn parse_project_routes_st_fallback_with_real_kind() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(only_pou(&p), (PouKind::FunctionBlock, "FB_Motor"));
 }
+
+/// `iec61131` 0.7.0 lexes unknown characters such as `{` as end of input and
+/// returns `Ok` with the rest of the unit dropped; that must not pass as a
+/// clean parse (leading pragma => zero declarations => silent `Program`).
+#[test]
+fn leading_pragma_on_valid_unit_is_not_a_silent_program() {
+    let src = "{attribute 'qualified_only'}\nFUNCTION_BLOCK FB_Motor\nVAR\n    a : INT;\n\
+               END_VAR\na := 1;\nEND_FUNCTION_BLOCK\n";
+    assert_fallback_kind(src, PouKind::FunctionBlock, "FB_Motor");
+}
+
+#[test]
+fn code_after_a_mid_unit_pragma_is_not_silently_dropped() {
+    let src =
+        "FUNCTION_BLOCK FB_A\nEND_FUNCTION_BLOCK\n{attribute 'x'}\nPROGRAM Main\nEND_PROGRAM\n";
+    assert_fallback_kind(src, PouKind::FunctionBlock, "FB_A");
+}
+
+#[test]
+fn trailing_trivia_after_a_clean_parse_keeps_the_parsed_pous() {
+    for tail in [
+        "",
+        "\n// trailing line comment",
+        "\n(* block *)\n/* c-style */\n",
+        "\n{attribute 'x'}\n",
+        "\n{unterminated pragma",
+    ] {
+        let src =
+            format!("FUNCTION_BLOCK FB_A\nEND_FUNCTION_BLOCK\nPROGRAM Main\nEND_PROGRAM{tail}");
+        let p = import(&src);
+        assert!(!has_warning(&p, "ST_PARSE_WARNING"), "tail {tail:?}");
+        let kinds: Vec<_> = p
+            .pous
+            .iter()
+            .map(|pou| (pou.kind, pou.name.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [(PouKind::FunctionBlock, "FB_A"), (PouKind::Program, "Main")],
+            "tail {tail:?}"
+        );
+    }
+}
+
+#[test]
+fn trivia_only_or_empty_input_is_not_a_parse_failure() {
+    for src in ["", "  \n\t", "// only\n(* comments *)\n{pragma}\n/* c */"] {
+        let p = import(src);
+        assert!(!has_warning(&p, "ST_PARSE_WARNING"), "src {src:?}");
+        assert!(!has_warning(&p, "ST_POU_KIND_DEFAULTED"), "src {src:?}");
+        assert_eq!(only_pou(&p), (PouKind::Program, "fallback"));
+    }
+}
