@@ -1,23 +1,32 @@
 # AGENTS.md — maiyulao-plc
 
-AI 驱动的无头 PLC 核心引擎（Rust，`AGPL-3.0-only`），面向 AI 提供 **画图 / 看图 / 审图 / 格式转换 / 仿真桥接**。
+AI 驱动的无头 PLC 核心引擎（Rust，`AGPL-3.0-only`），面向 AI 提供 **JS/TS 编译/反编译 · 画图 / 看图 / 审图 / 格式转换 / 仿真桥接**。
 
-## 架构铁律
+> **黄金手册（唯一架构准则）**：动代码前必须先读 [`docs/ARCHITECTURE_SPEC_V1.md`](docs/ARCHITECTURE_SPEC_V1.md)（v1.2，已冻结）。任何新增/修改不得违反其中的依赖矩阵、五条硬不变量和八条机械红线。
 
-1. **用库不造轮子**：复用成熟三方库（`plcopen`、`l5x`、`iec61131`、`quick-xml`、`roxmltree`、`petgraph`、`rust-sugiyama`、`svg`、`resvg`、`rmcp`、`schemars`、`clap`）；不要从零手写 XML/IEC 解析器、通用图布局或 SVG 光栅化。
-2. **统一中立 IR（`plc-ir`）做唯一真相**：禁止做 N×M 格式直转。任何有损导入/导出**必须**写入 `ConversionWarning`，严禁静默丢元素。
-3. **三通道输出**：渲染器必须保持同一套稳定 `node_id` 产出：① `SVG`（带 `data-id`/`data-tag`/`data-rung`）② `layout.json`（精确 `bbox`）③ 规范文本视图 + 可选 `PNG`（`resvg`，缓存系统字体）。LD 梯形图走确定性电气轨线网格，**禁止**丢给 Sugiyama/力导向布局。
-4. **反伪协议**：`plc-sim::probe_ironplc()` 必须真实探测 `ironplcc`/`ironplcvm` 并跑 `--version`，严禁硬编码就绪。
-5. **`unsafe_code = "deny"`**：全 workspace 禁止 `unsafe`。
-6. **2c/2g 开发机纪律**：云服务器仅做编辑、轻量校验和任务编排；Rust 全量编译与 `cargo clippy` / `cargo test` 放 GitHub Actions（或高配本地机）。
+## 架构铁律（与 `docs/ARCHITECTURE_SPEC_V1.md` 同步）
+
+1. **用库不造轮子**：复用成熟三方库（`plcopen`、`l5x`、`iec61131`、`quick-xml`、`roxmltree`、`petgraph`、`rust-sugiyama`、`svg`、`resvg`、`rmcp`、`schemars`、`clap`、后续 pinned `qa-agent-vm`）；不要从零手写解析器、JS 引擎、图布局或 SVG 光栅化。
+2. **唯一解析入口与物理隔离**：**只有 `plc-io` 允许解析 `.xml`/`.L5X`/`.TcPOU`/`.st` 原始文本**；`plc-io`、`plc-render`、`plc-lint`、`plc-sim` 四个业务 crate **绝不互引**。
+3. **四级分层 IR 与五条不变量**：
+   - 只有 `L0 ProjIR` 可读写（`FieldValue<T>` 三态防默认值污染 + `UnknownAttrBag` + POU `revision`）；下游只读消费 `L1 SemIR`（私有构造 `freeze()`、按 POU 分片、**严禁在 `SemIR` 删死梯级/悬空引脚**）。
+   - `L1 → L2` 唯一由 `plc_ir::lower_to_exec()` 产出（`OnceLock` 只缓存成功 `(Arc<ExecIR>, u64)`，绝不缓存 `Err(BudgetExceeded)`，命中仍扣轻量预算）。
+   - **互斥三桶 `LossyLedger`**：`exact_preserved + unknown_bagged + degraded_or_dropped.len() == source_items_total`（禁止假无损）。
+   - **燃料计步 `&mut FuelBudget`**、**显式 `DialectProfile`**（含第 0 拍 `prescan` 与 `MemoryArena` 物理字节重叠区、S7 `%MW0` 大端 vs slice `.%X0` 小端、Logix 异步 I/O）。
+   - **确定性输出**：账本 / `SMT-LIB2` / `decompile()` 严禁直接遍历无序 `HashMap`。
+4. **WASM 纯净与 VM 隔离**：`plc-ir` 禁 `std::fs` / `std::process` / `std::time::{Instant, SystemTime}`；`qa-agent-vm` 仅限 `plc-vm/src/engine.rs`（`#[cfg(feature = "js-vm")]`，零原生类型外泄）。
+5. **三通道输出与反伪协议**：渲染保持稳定 `node_id` 产出 `SVG` / `layout.json` / `.txt`（+ 可选 `PNG`），LD 走确定性电气轨线网格；外部 `ironplcc`/`ironplcvm`/`z3` 必须真实探测，严禁硬编码就绪。
+6. **安全与语料红线**：`unsafe_code = "deny"`；生产代码（非 `#[cfg(test)]`）禁裸 `.unwrap()`/`.expect()`；`OSCAT`（`EPL-2.0`）等外部语料仅测试期磁盘读取，严禁 `include_bytes!`。
+7. **2c/2g 开发机纪律**：云服务器仅做编辑、轻量校验和任务编排；Rust 全量编译与 `cargo clippy` / `cargo test` 放 GitHub Actions（或高配本地机）。
 
 ## 目录分层
 
-- `crates/plc-ir`：中立 IR（Project/POU/Tag/LD/FBD/SFC/ST/IL + Canonical JSON + 规范梯级文本）
-- `crates/plc-io`：格式自动识别 + 导入导出（IR JSON / PLCopen TC6 XML / Rockwell L5X / ST / TwinCAT XML）
-- `crates/plc-render`：画图 + 看图（LD 轨线 SVG + FBD/SFC Sugiyama SVG + `resvg` PNG + bbox JSON）
-- `crates/plc-lint`：审图（`PLC001`–`PLC007` 静态检查 + `petgraph` 拓扑/环检测 + Rung 级语义 Diff）
-- `crates/plc-sim`：单扫布尔 LD 求值器 + 可选外部 `IronPLC v0.266.0+` CLI 适配器
+- `crates/plc-ir`：中立 IR（`L0 ProjIR` / `L1 SemIR` / `L2 ExecIR`、`LossyLedger`、`FuelBudget`、`DialectProfile`、`PlcErrorCode`、`ident`）
+- `crates/plc-io`：唯一格式解析入口 + 导入导出 + `SnapshotId` LRU（IR JSON / PLCopen TC6 / L5X / TwinCAT / SimaticML / ST）
+- `crates/plc-render`：画图 + 看图（`L3 ViewIR`：LD 轨线 SVG + FBD/SFC Sugiyama SVG + `resvg` PNG + bbox JSON）
+- `crates/plc-lint`：审图（`PLC001`–`PLC018` + `petgraph` 拓扑/环检测 + Rung/变量级 Diff + SMT-LIB2）
+- `crates/plc-sim`：虚拟时钟闭环仿真 + 有状态 FB + 可选外部 `IronPLC` 适配器
+- `crates/plc-vm`（M11 规划）：`#[cfg(feature = "js-vm")]` 隔离 `qa-agent-vm` + `plc_eval` + 反编译器 `decompile()`
 - `crates/plc-cli`：`maiyulao-plc` 无头 CLI + `rmcp` stdio MCP Server
 
 ## 本地验证命令
@@ -26,7 +35,9 @@ AI 驱动的无头 PLC 核心引擎（Rust，`AGPL-3.0-only`），面向 AI 提�
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# M10 落地后必跑：
+# python3 scripts/ci/verify_architecture_gates.py
 ```
 
 > 若本地使用指定 rustup 工具链，前置 `RUSTUP_TOOLCHAIN=1.98.0`。
-> 本项目许可为 `AGPL-3.0-only`；引入新依赖前须确认许可兼容（MIT / Apache-2.0 / MPL-2.0 / LGPL-3.0）。
+> 本项目许可为 `AGPL-3.0-only`（作者保留商业双许可权利，外部 PR 需签 CLA）；第三方依赖仅允许 `MIT / Apache-2.0 / MPL-2.0 / BSD / Unicode-3.0`（零第三方 GPL/AGPL）。
