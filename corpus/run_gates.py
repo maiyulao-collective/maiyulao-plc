@@ -24,13 +24,17 @@
   ``ironplcc compile <st> --output <iplc>``，再（若存在）``ironplcvm run <iplc> --scans N``。
   探测不到 ``ironplcc`` 时 ``available: false`` + ``status: unavailable``；只有编译器没有 VM 时
   ``status: compiled_vm_unavailable``，不冒充跑过。
-- **L5 反编译回放**：``decompile()`` 属 M12（尚未合入），一律
-  ``status: pending_m12_decompiler``，``available: false``，绝不 PASS。
+- **L5 反编译回放**（M12b）：对 L1 已导入的工程跑 ``maiyulao-plc decompile <file> -o code.js``，
+  记下 ``meta.semantic_fingerprint`` 与 ``loss_report``。先用 ``maiyulao-plc eval`` 探测一次 CLI 是否带
+  ``js-vm``：不带时（``eval`` 退出 2 且报 ``TOOL_UNAVAILABLE``）只如实报
+  ``status: decompiled_no_js_vm``（``replayed: false``），绝不 PASS；带 ``js-vm`` 时跑完整往返
+  ``decompile → eval code.js → 比对 projects[0].semantic_fingerprint``，一致 ``pass``，
+  不一致 / 反编译或回放出错为 ``fail``。
 
 退出码：
 
-- ``0``：硬门禁（L1）全部通过；``--strict`` 时 L2/L3/L4 亦无 ``fail``。
-- ``1``：存在硬门禁失败（或 ``--strict`` 下存在 L2/L3/L4 失败）。
+- ``0``：硬门禁（L1）全部通过；``--strict`` 时 L2/L3/L4/L5 亦无 ``fail``。
+- ``1``：存在硬门禁失败（或 ``--strict`` 下存在 L2/L3/L4/L5 失败）。
 - ``2``：参数 / 环境错误（CLI 二进制不存在或不可执行、输出路径不可写等）。
 
 用法::
@@ -98,11 +102,9 @@ NO_PROGRAM_CODE = "P4020"
 
 LEDGER_KEYS = ("exact_preserved", "unknown_bagged", "degraded_or_dropped", "source_items_total")
 
-L5_PENDING = {
-    "available": False,
-    "status": "pending_m12_decompiler",
-    "reason": "decompile()/plc_eval 属 M12（plc-vm，尚未合入）；L5 反编译回放未实现，不计 PASS",
-}
+L5_METHOD = "decompile_eval_fingerprint"
+L5_PROBE_SCRIPT = "return 1;\n"
+TOOL_UNAVAILABLE = "TOOL_UNAVAILABLE"
 
 
 # ---------------------------------------------------------------------------
@@ -636,6 +638,79 @@ def gate_l4(
 # ---------------------------------------------------------------------------
 
 
+def probe_js_vm(cli: Path, runner: Runner, timeout: float, work: Path, scrub: Scrubber) -> Dict[str, Any]:
+    """CLI 是否带 ``js-vm``：跑一次 ``eval``，按退出码与 ``TOOL_UNAVAILABLE`` 如实判定。"""
+    script = work / "l5-probe.js"
+    script.write_text(L5_PROBE_SCRIPT, encoding="utf-8")
+    res = runner([str(cli), "eval", str(script)], timeout)
+    crash = classify_crash(res)
+    if crash:
+        return {"js_vm": False, "probe": crash, "detail": scrub(res.stderr or res.error or "")}
+    if res.returncode == 0:
+        return {"js_vm": True, "probe": "eval_ok"}
+    if TOOL_UNAVAILABLE in res.stderr:
+        return {"js_vm": False, "probe": "tool_unavailable"}
+    return {"js_vm": False, "probe": "eval_error", "exit_code": res.returncode, "detail": scrub(res.stderr)}
+
+
+def gate_l5(
+    cli: Path, inp: Input, l1: Dict[str, Any], js_vm: bool, runner: Runner, timeout: float, work: Path, scrub: Scrubber
+) -> Dict[str, Any]:
+    base: Dict[str, Any] = {"method": L5_METHOD, "js_vm": js_vm}
+    if l1.get("outcome") != "imported":
+        return {**base, "status": "skipped", "reason": "L1 未成功导入"}
+    code_path = work / "decompiled.js"
+    dec = runner([str(cli), "decompile", str(inp.path), "-o", str(code_path)], timeout)
+    crash = classify_crash(dec)
+    if crash or dec.returncode != 0:
+        out = {**base, "status": "fail", "stage": "decompile", "outcome": crash or "decompile_error",
+               "exit_code": dec.returncode, "detail": scrub(dec.stderr or dec.error or "")}
+        if dec.timed_out:
+            out["timeout_s"] = timeout
+        return out
+    try:
+        report = json.loads(dec.stdout)
+        expected = report["meta"]["semantic_fingerprint"]
+        loss = report["loss_report"]
+        exact = bool(loss["fingerprint_exact"])
+        unsupported = len(loss.get("unsupported") or [])
+    except (ValueError, KeyError, TypeError):
+        return {**base, "status": "fail", "stage": "decompile", "outcome": "invalid_json", "detail": scrub(dec.stdout)}
+    if not code_path.is_file():
+        return {**base, "status": "fail", "stage": "decompile", "outcome": "code_not_written"}
+    base.update(
+        fingerprint=expected,
+        fingerprint_exact_claimed=exact,
+        unsupported_count=unsupported,
+        code_bytes=code_path.stat().st_size,
+    )
+    if not js_vm:
+        return {**base, "status": "decompiled_no_js_vm", "replayed": False,
+                "reason": "CLI 未带 js-vm feature：只验证了 decompile，未回放 code，不计 PASS"}
+    ev = runner([str(cli), "eval", str(code_path)], timeout)
+    crash = classify_crash(ev)
+    if crash or ev.returncode != 0:
+        out = {**base, "status": "fail", "stage": "eval", "replayed": False, "outcome": crash or "eval_error",
+               "exit_code": ev.returncode, "detail": scrub(ev.stderr or ev.error or "")}
+        if ev.timed_out:
+            out["timeout_s"] = timeout
+        return out
+    try:
+        projects = json.loads(ev.stdout)["projects"]
+        got = projects[0].get("semantic_fingerprint") if projects else None
+        freeze_error = projects[0].get("freeze_error") if projects else "eval built no project"
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return {**base, "status": "fail", "stage": "eval", "replayed": True, "outcome": "invalid_json", "detail": scrub(ev.stdout)}
+    out = {**base, "replayed": True, "replayed_fingerprint": got}
+    if got == expected:
+        out["status"] = "pass"
+        return out
+    out.update(status="fail", stage="compare", outcome="fingerprint_mismatch")
+    if freeze_error:
+        out["detail"] = scrub(str(freeze_error))
+    return out
+
+
 def summarize(files: List[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
     summary: Dict[str, Dict[str, int]] = {}
     for g in GATES:
@@ -649,7 +724,7 @@ def summarize(files: List[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
 
 def decide_exit(files: List[Dict[str, Any]], strict: bool) -> Tuple[int, List[Dict[str, str]]]:
     hard: List[Dict[str, str]] = []
-    gates = ("L1", "L2", "L3", "L4") if strict else ("L1",)
+    gates = ("L1", "L2", "L3", "L4", "L5") if strict else ("L1",)
     for f in files:
         for g in gates:
             if f[g]["status"] == "fail":
@@ -678,6 +753,8 @@ def run_gates(
     with tempfile.TemporaryDirectory(prefix="plc-gates-") as tmp:
         tmp_path = Path(tmp)
         scrub.add(tmp_path, "<tmp>")
+        l5_probe = probe_js_vm(cli, runner, timeout, tmp_path, scrub)
+        js_vm = bool(l5_probe["js_vm"])
         for idx, inp in enumerate(inputs):
             work = tmp_path / f"{idx:06d}"
             work.mkdir()
@@ -690,7 +767,7 @@ def run_gates(
                 "L2": gate_l2(summary, l1),
                 "L3": gate_l3(cli, inp, summary, l1, runner, timeout, work, scrub),
                 "L4": gate_l4(cli, inp, l1, iron, runner, timeout, work, scrub),
-                "L5": dict(L5_PENDING),
+                "L5": gate_l5(cli, inp, l1, js_vm, runner, timeout, work, scrub),
             }
             files.append(rec)
             shutil.rmtree(work, ignore_errors=True)
@@ -705,7 +782,7 @@ def run_gates(
             "strict": strict,
             "ironplc_profile": iron.profile,
             "ironplc_scans": max(1, iron.scans),
-            "hard_gates": ["L1", "L2", "L3", "L4"] if strict else ["L1"],
+            "hard_gates": ["L1", "L2", "L3", "L4", "L5"] if strict else ["L1"],
         },
         "tools": tools or {},
         "gates": {
@@ -717,7 +794,14 @@ def run_gates(
                 "vm_available": iron.ironplcvm is not None,
                 "check": "ironplcc compile + ironplcvm run",
             },
-            "L5": dict(L5_PENDING),
+            "L5": {
+                "available": True,
+                "js_vm": js_vm,
+                "probe": l5_probe,
+                "method": L5_METHOD,
+                "check": "decompile -> eval code -> semantic_fingerprint 比对（无 js-vm 时只报 decompiled_no_js_vm）",
+                "fingerprint_available": True,
+            },
         },
         "inputs": inputs_meta,
         "files": files,

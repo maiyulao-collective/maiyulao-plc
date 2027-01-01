@@ -1,5 +1,5 @@
 //! Native `PlcVmHost` bridge (no JS engine needed): build → SemIR lint / sim /
-//! render / SMT, export, sandbox gate and honest M12 decompile.
+//! render / SMT, export, sandbox gate and M12 decompile.
 
 use plc_ir::{FuelBudget, PlcErrorCode};
 use plc_vm::{PlcVmHost, VmConfig};
@@ -129,13 +129,110 @@ fn fb_instance_auto_declared_and_exports() {
 }
 
 #[test]
-fn decompile_is_honest_tool_unavailable_until_m12() {
+fn decompile_emits_builder_code_and_raw_builders_replay_natively() {
     let mut h = host(None);
     let id = motor(&mut h);
+    let out = call(&mut h, "project_decompile", json!({"id": id}));
+    let code = out["code"].as_str().unwrap();
+    assert!(code.contains("plc.fb.ton(\"T1\""), "{code}");
+    assert_eq!(out["loss_report"]["fingerprint_exact"], json!(true));
     assert_eq!(
-        err(&mut h, "project_decompile", json!({"id": id})),
-        PlcErrorCode::ToolUnavailable
+        err(&mut h, "project_decompile", json!({"id": 999})),
+        PlcErrorCode::InvalidArgs
     );
+    // The new host surface behind rungWith / il / body / dataType / empty().
+    let p2 = call(&mut h, "project_new", json!({"name": "Raw"}))["id"]
+        .as_u64()
+        .unwrap();
+    call(&mut h, "pou_add", json!({"id": p2, "pou": {"name": "L"}}));
+    call(
+        &mut h,
+        "pou_rung",
+        json!({"id": p2, "pou": "L", "number": 7, "autoDeclare": false, "root":
+            {"kind": "series", "items": [{"kind": "empty"},
+             {"kind": "block", "name": "TON", "instance": "Ghost", "inputs": [], "outputs": []}]}}),
+    );
+    call(
+        &mut h,
+        "pou_add",
+        json!({"id": p2, "pou": {"name": "I", "lang": "il"}}),
+    );
+    call(
+        &mut h,
+        "pou_il",
+        json!({"id": p2, "pou": "I", "source": "LD A"}),
+    );
+    call(
+        &mut h,
+        "pou_raw_body",
+        json!({"id": p2, "pou": "L", "body": {"type": "empty"}}),
+    );
+    call(
+        &mut h,
+        "data_type",
+        json!({"id": p2, "def": {"name": "U", "base_type": "STRUCT"}}),
+    );
+    assert_eq!(
+        err(
+            &mut h,
+            "data_type",
+            json!({"id": p2, "def": {"name": "u", "base_type": "STRUCT"}})
+        ),
+        PlcErrorCode::InvalidArgs
+    );
+    assert_eq!(
+        err(
+            &mut h,
+            "pou_rung",
+            json!({"id": p2, "pou": "I", "root": {"kind": "empty"}})
+        ),
+        PlcErrorCode::UnsupportedConstruct
+    );
+    let doc = h.document(p2).unwrap();
+    assert_eq!(doc.data_types.len(), 1);
+    assert!(matches!(doc.pous[0].body, plc_ir::PouBody::Empty));
+    assert_eq!(doc.pous[0].language, plc_ir::PouLanguage::Ld);
+    assert!(
+        doc.pous[0].variables.is_empty(),
+        "autoDeclare: false declares nothing"
+    );
+    assert!(matches!(&doc.pous[1].body, plc_ir::PouBody::InstructionList(s) if s == "LD A"));
+    assert_eq!(h.documents().count(), 2);
+}
+
+#[test]
+fn explicit_rung_number_and_ids_are_kept() {
+    let mut h = host(None);
+    let id = call(&mut h, "project_new", json!({"name": "N"}))["id"]
+        .as_u64()
+        .unwrap();
+    call(&mut h, "pou_add", json!({"id": id, "pou": {"name": "M"}}));
+    call(
+        &mut h,
+        "pou_rung",
+        json!({"id": id, "pou": "M", "number": 4, "root":
+            {"kind": "series", "items": [{"kind": "contact", "operand": "A", "contact_kind": "normal", "id": "keep"},
+             {"kind": "block", "name": "TON", "instance": "T9", "inputs": [], "outputs": []}]}}),
+    );
+    assert_eq!(
+        err(
+            &mut h,
+            "pou_rung",
+            json!({"id": id, "pou": "M", "number": -1, "root": {"kind": "empty"}})
+        ),
+        PlcErrorCode::InvalidArgs
+    );
+    let doc = h.document(id).unwrap();
+    let plc_ir::PouBody::Ladder(rungs) = &doc.pous[0].body else {
+        panic!("not ladder")
+    };
+    assert_eq!(rungs[0].number, 4);
+    let text = serde_json::to_string(&rungs[0].root).unwrap();
+    assert!(
+        text.contains("\"keep\"") && text.contains("\"r4_1\""),
+        "{text}"
+    );
+    assert_eq!(doc.pous[0].variables[0].name, "T9", "default autoDeclare");
 }
 
 #[test]

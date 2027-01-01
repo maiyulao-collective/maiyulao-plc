@@ -3,7 +3,7 @@
 //! budget metering and success-only lowering cache.
 
 use super::*;
-use crate::{run_ld_scenario, run_ld_scenario_budgeted, AsyncInput, ScanStep};
+use crate::{run_ld_scenario_budgeted, AsyncInput, ScanStep};
 use plc_ir::{
     freeze, DialectProfile, FreezeOpts, LdNode, PinBinding, PlcErrorCode, Pou, PouKind,
     PouLanguage, ProjIR, Project, Rung, SourceFormat, Tag, VarScope,
@@ -181,10 +181,11 @@ fn legacy_entry_points_are_metered_and_depth_bounded() {
     let sc = scenario(vec![step(&[("Start", true)], &[("Motor", true)]); 5]);
     let e = run_ld_scenario_budgeted(&p, &sc, &mut FuelBudget::new(12, 64, 1 << 20)).err();
     assert!(matches!(e, Some(ref e) if e.code() == PlcErrorCode::BudgetExceeded));
-    // The compatibility shim is exactly the budgeted runner with a default budget.
-    let shim = run_ld_scenario(&p, &sc);
-    let budgeted = run_ld_scenario_budgeted(&p, &sc, &mut FuelBudget::default());
-    assert_eq!(shim, budgeted);
+    // A fresh default budget is deterministic: two runs report identically.
+    let first = run_ld_scenario_budgeted(&p, &sc, &mut FuelBudget::default());
+    let second = run_ld_scenario_budgeted(&p, &sc, &mut FuelBudget::default());
+    assert!(first.as_ref().is_ok_and(|r| r.passed));
+    assert_eq!(first, second);
 }
 
 #[test]
@@ -196,7 +197,8 @@ fn semir_engine_matches_legacy_seal_in_and_reports_honest_tiers() {
         step(&[("Stop", true)], &[("Motor", false)]),
         step(&[("Stop", false)], &[("Motor", false)]),
     ]);
-    let legacy = run_ld_scenario(&p, &sc).unwrap_or_else(|e| panic!("{e}"));
+    let legacy = run_ld_scenario_budgeted(&p, &sc, &mut FuelBudget::default())
+        .unwrap_or_else(|e| panic!("{e}"));
     let sem = freeze_project(&p, DialectProfile::IecStrict);
     let r = run(&sem, &sc);
     assert_passed(&r);
@@ -501,7 +503,8 @@ fn synchronous_dialects_ignore_async_inputs_with_a_warning() {
         .warnings
         .iter()
         .any(|w| w.contains("async_inputs ignored")));
-    let legacy = run_ld_scenario(&p, &sc).unwrap_or_else(|e| panic!("{e}"));
+    let legacy = run_ld_scenario_budgeted(&p, &sc, &mut FuelBudget::default())
+        .unwrap_or_else(|e| panic!("{e}"));
     assert!(legacy.warnings.iter().any(|w| w.contains("async_inputs")));
 }
 

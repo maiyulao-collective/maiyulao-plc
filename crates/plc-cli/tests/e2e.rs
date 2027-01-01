@@ -18,8 +18,8 @@ use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-plc");
 
-/// The 8 MCP tools exposed by `maiyulao-plc mcp`.
-const MCP_TOOLS: [&str; 8] = [
+/// The 10 MCP tools exposed by `maiyulao-plc mcp` (8 atomic + `plc_decompile` / `plc_eval`).
+const MCP_TOOLS: [&str; 10] = [
     "plc_inspect",
     "plc_lint",
     "plc_diff",
@@ -28,6 +28,8 @@ const MCP_TOOLS: [&str; 8] = [
     "plc_sim_probe",
     "plc_export_st",
     "plc_sim_run",
+    "plc_decompile",
+    "plc_eval",
 ];
 
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -1210,6 +1212,39 @@ fn mcp_stdio_reuses_semir_cache_across_tool_calls() {
         };
         results.push(value);
     }
+    // plc_decompile always works; plc_eval is honest about the JS VM.
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 50, "method": "tools/call", "params": {
+            "name": "plc_decompile", "arguments": {"path": input, "dialect": "siemens_s7"}}}),
+    );
+    let dec = wait_for(50);
+    assert_ne!(dec["result"]["isError"], true, "{dec:#}");
+    let dec = &dec["result"]["structuredContent"];
+    assert_eq!(dec["dialect"], "siemens_s7", "{dec:#}");
+    assert_eq!(dec["loss_report"]["fingerprint_exact"], true, "{dec:#}");
+    let code_text = dec["code"].as_str().expect("code").to_string();
+    send(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 51, "method": "tools/call", "params": {
+            "name": "plc_eval", "arguments": {"source": code_text}}}),
+    );
+    let ev = wait_for(51);
+    if cfg!(feature = "js-vm") {
+        assert_ne!(ev["result"]["isError"], true, "{ev:#}");
+        assert_eq!(
+            ev["result"]["structuredContent"]["projects"][0]["semantic_fingerprint"],
+            dec["meta"]["semantic_fingerprint"],
+            "{ev:#}"
+        );
+    } else {
+        assert!(
+            ev["result"]["isError"] == true || !ev["error"].is_null(),
+            "{ev:#}"
+        );
+        assert!(ev.to_string().contains("TOOL_UNAVAILABLE"), "{ev:#}");
+    }
+
     let first = &results[0];
     assert_eq!(first["dialect"], "iec_strict");
     assert_eq!(results[1]["project"], "motor_seal_in");
@@ -1239,4 +1274,193 @@ fn mcp_stdio_reuses_semir_cache_across_tool_calls() {
     let status = child.wait().expect("wait for MCP server");
     assert!(status.success(), "MCP server exited with {status:?}");
     reader.join().expect("reader thread");
+}
+
+// ---------------------------------------------------------------------------
+// M12b: decompile / eval / sdk-dts / sdk-help (L5 round trip through the binary)
+// ---------------------------------------------------------------------------
+
+/// Every fixture the L5 gate replays (scenario files are not projects).
+fn project_fixtures() -> Vec<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut all: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("fixtures dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !p.to_string_lossy().ends_with(".scenario.json"))
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn decompile_cli_reports_code_and_honest_loss_report() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let code_path = dir.path().join("motor.js");
+    let out = run([
+        OsStr::new("decompile"),
+        fixture("motor_seal_in.plc.json").as_os_str(),
+        OsStr::new("-o"),
+        code_path.as_os_str(),
+    ]);
+    assert_code(&out, 0);
+    let report = stdout_json(&out);
+    for key in [
+        "snapshot_version",
+        "dialect",
+        "meta",
+        "pous",
+        "tags",
+        "code",
+        "loss_report",
+    ] {
+        assert!(!report[key].is_null(), "missing {key}: {report:#}");
+    }
+    assert_eq!(report["loss_report"]["fingerprint_exact"], true);
+    let code_text = fs::read_to_string(&code_path).expect("code file");
+    assert_eq!(report["code"].as_str(), Some(code_text.as_str()));
+    assert!(code_text.contains("new plc.Project("), "{code_text}");
+    // Deterministic across processes.
+    let again = run([
+        OsStr::new("decompile"),
+        fixture("motor_seal_in.plc.json").as_os_str(),
+    ]);
+    assert_code(&again, 0);
+    assert_eq!(stdout_json(&again), report);
+    // --dialect is honoured, --no-comments accepted.
+    let s7 = run([
+        OsStr::new("--dialect"),
+        OsStr::new("siemens_s7"),
+        OsStr::new("decompile"),
+        OsStr::new("--no-comments"),
+        fixture("motor_seal_in.plc.json").as_os_str(),
+    ]);
+    assert_code(&s7, 0);
+    assert_eq!(stdout_json(&s7)["dialect"], "siemens_s7");
+    // Every repo fixture decompiles exactly (pure Rust, no js-vm needed).
+    for path in project_fixtures() {
+        let out = run([OsStr::new("decompile"), path.as_os_str()]);
+        assert_code(&out, 0);
+        let rep = stdout_json(&out);
+        assert_eq!(
+            rep["loss_report"]["fingerprint_exact"],
+            true,
+            "{}",
+            path.display()
+        );
+    }
+    // Errors keep the exit-code contract.
+    let missing = run([OsStr::new("decompile"), OsStr::new("/nonexistent/x.json")]);
+    assert_code(&missing, 2);
+    let starved = run([
+        OsStr::new("--fuel-steps"),
+        OsStr::new("3"),
+        OsStr::new("decompile"),
+        fixture("motor_seal_in.plc.json").as_os_str(),
+    ]);
+    assert_code(&starved, 2);
+    assert!(String::from_utf8_lossy(&starved.stderr).contains("BUDGET_EXCEEDED"));
+}
+
+#[test]
+fn sdk_dts_and_help_print_single_sources() {
+    let dts = run(["sdk-dts"]);
+    assert_code(&dts, 0);
+    let text = String::from_utf8_lossy(&dts.stdout);
+    assert!(
+        text.contains("declare class Project")
+            && text.contains("decompile(opts?: DecompileOpts): DecompileOutput;")
+    );
+    let help = run(["sdk-help"]);
+    assert_code(&help, 0);
+    assert!(help.stdout.len() <= 2048, "plc.help() must stay <= 2 KiB");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("view:"));
+}
+
+#[cfg(not(feature = "js-vm"))]
+#[test]
+fn eval_without_js_vm_is_honest_tool_unavailable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("s.js");
+    fs::write(&script, "return 1;").expect("script");
+    let out = run([OsStr::new("eval"), script.as_os_str()]);
+    assert_code(&out, 2);
+    assert!(out.stdout.is_empty(), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("TOOL_UNAVAILABLE"),
+        "{}",
+        describe(&out)
+    );
+}
+
+#[cfg(feature = "js-vm")]
+#[test]
+fn l5_roundtrip_decompile_eval_fingerprint_for_every_fixture() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixtures = project_fixtures();
+    assert!(fixtures.len() >= 8);
+    for (i, path) in fixtures.iter().enumerate() {
+        let code_path = dir.path().join(format!("f{i}.js"));
+        let dec = run([
+            OsStr::new("decompile"),
+            path.as_os_str(),
+            OsStr::new("-o"),
+            code_path.as_os_str(),
+        ]);
+        assert_code(&dec, 0);
+        let dec = stdout_json(&dec);
+        assert_eq!(
+            dec["loss_report"]["fingerprint_exact"],
+            true,
+            "{}",
+            path.display()
+        );
+        let ev = run([OsStr::new("eval"), code_path.as_os_str()]);
+        assert_code(&ev, 0);
+        let ev = stdout_json(&ev);
+        assert_eq!(
+            ev["projects"][0]["semantic_fingerprint"],
+            dec["meta"]["semantic_fingerprint"],
+            "L5 mismatch for {}",
+            path.display()
+        );
+        assert_eq!(ev["value"]["dialect"], dec["dialect"]);
+    }
+}
+
+#[cfg(feature = "js-vm")]
+#[test]
+fn eval_cli_sandbox_workspace_and_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("build.js");
+    fs::write(
+        &script,
+        "const p = new plc.Project({ name: 'Cli', dialect: 'rockwell_logix' });\n\
+         p.globalTag({ name: 'Run', type: 'BOOL', retain: true });\n\
+         p.pou({ name: 'Main' }).rung(plc.ld.xic('Run'), plc.fb.ctu('C1', { PV: '10' }));\n\
+         p.save('out.plc.json'); return p.info().name;",
+    )
+    .expect("script");
+    let out = run([
+        OsStr::new("eval"),
+        script.as_os_str(),
+        OsStr::new("--workspace"),
+        dir.path().as_os_str(),
+    ]);
+    assert_code(&out, 0);
+    let report = stdout_json(&out);
+    assert_eq!(report["value"], "Cli");
+    assert_eq!(report["projects"][0]["dialect"], "rockwell_logix");
+    assert!(dir.path().join("out.plc.json").exists());
+    // Without --workspace there is no file access.
+    let out = run([OsStr::new("eval"), script.as_os_str()]);
+    assert_code(&out, 2);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("SANDBOX_VIOLATION"),
+        "{}",
+        describe(&out)
+    );
+    fs::write(&script, "throw new Error('boom');").expect("script");
+    let out = run([OsStr::new("eval"), script.as_os_str()]);
+    assert_code(&out, 2);
 }

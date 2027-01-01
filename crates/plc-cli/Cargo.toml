@@ -7,6 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "Headless CLI and rmcp MCP server for maiyulao-plc."
 
+[features]
+default = []
+# Carries the pinned JS engine into `eval` / `plc_eval` (and the full L5
+# round trip). Off by default: without it `eval` honestly reports
+# TOOL_UNAVAILABLE (exit 2) and `decompile` still works (pure Rust).
+js-vm = ["plc-vm/js-vm"]
+
 [[bin]]
 name = "maiyulao-plc"
 path = "src/main.rs"
@@ -17,6 +24,7 @@ plc-io.workspace = true
 plc-render.workspace = true
 plc-lint.workspace = true
 plc-sim.workspace = true
+plc-vm.workspace = true
 clap.workspace = true
 rmcp.workspace = true
 schemars.workspace = true

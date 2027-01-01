@@ -24,18 +24,25 @@ type LdNode =
   | { kind: "coil"; operand: string; coil_kind: "normal" | "negated" | "set" | "reset"; id?: string }
   | { kind: "block"; name: string; instance?: string; inputs: Pin[]; outputs: Pin[]; id?: string }
   | { kind: "series"; items: LdNode[] }
-  | { kind: "parallel"; branches: LdNode[] };
+  | { kind: "parallel"; branches: LdNode[] }
+  | { kind: "empty" };
 interface Pin { pin: string; operand: string }
 
-/** Ladder builders. An array passed where a node is expected means series. */
+/**
+ * Ladder builders. An array passed where a node is expected means series;
+ * `series` of a single node returns that node. The optional `id` pins the
+ * node id (assigned as `r<rung>_<n>` when omitted).
+ */
 interface Ld {
-  xic(tag: string): LdNode; xio(tag: string): LdNode;
-  xicp(tag: string): LdNode; xicn(tag: string): LdNode;
-  ote(tag: string): LdNode; otn(tag: string): LdNode;
-  otl(tag: string): LdNode; otu(tag: string): LdNode;
+  xic(tag: string, id?: string): LdNode; xio(tag: string, id?: string): LdNode;
+  xicp(tag: string, id?: string): LdNode; xicn(tag: string, id?: string): LdNode;
+  ote(tag: string, id?: string): LdNode; otn(tag: string, id?: string): LdNode;
+  otl(tag: string, id?: string): LdNode; otu(tag: string, id?: string): LdNode;
   series(...nodes: (LdNode | LdNode[])[]): LdNode;
   parallel(...branches: (LdNode | LdNode[])[]): LdNode;
-  block(name: string, instance: string | null, pins: Record<string, string>): LdNode;
+  /** An empty ladder element (kept verbatim, e.g. in dead rungs). */
+  empty(): LdNode;
+  block(name: string, instance: string | null, pins: Record<string, string>, id?: string): LdNode;
 }
 
 /**
@@ -45,13 +52,13 @@ interface Ld {
  * The instance is declared as a local of the block type when missing.
  */
 interface Fb {
-  ton(instance: string, pins?: Record<string, string>): LdNode;
-  tof(instance: string, pins?: Record<string, string>): LdNode;
-  tp(instance: string, pins?: Record<string, string>): LdNode;
-  ctu(instance: string, pins?: Record<string, string>): LdNode;
-  ctd(instance: string, pins?: Record<string, string>): LdNode;
-  rs(instance: string, pins?: Record<string, string>): LdNode;
-  sr(instance: string, pins?: Record<string, string>): LdNode;
+  ton(instance: string, pins?: Record<string, string>, id?: string): LdNode;
+  tof(instance: string, pins?: Record<string, string>, id?: string): LdNode;
+  tp(instance: string, pins?: Record<string, string>, id?: string): LdNode;
+  ctu(instance: string, pins?: Record<string, string>, id?: string): LdNode;
+  ctd(instance: string, pins?: Record<string, string>, id?: string): LdNode;
+  rs(instance: string, pins?: Record<string, string>, id?: string): LdNode;
+  sr(instance: string, pins?: Record<string, string>, id?: string): LdNode;
 }
 
 interface FbdGraph {
@@ -63,6 +70,25 @@ interface SfcChart {
   transitions: { id: string; from_step: string; to_step: string; condition: string }[];
 }
 
+/** Verbatim POU body, the `PouBody` JSON of the IR. */
+type PouBody =
+  | { type: "ladder"; value: { number: number; comment?: string | null; root: LdNode; raw_text?: string | null }[] }
+  | { type: "fbd"; value: FbdGraph }
+  | { type: "sfc"; value: SfcChart }
+  | { type: "structured_text"; value: string }
+  | { type: "instruction_list"; value: string }
+  | { type: "empty" };
+
+/** UDT / alias definition (IR `DataTypeDef`). */
+interface DataTypeDef { name: string; base_type: string; fields?: (TagSpecIr)[]; comment?: string | null }
+interface TagSpecIr {
+  name: string; data_type: string; scope?: VarScope;
+  address?: string | null; initial_value?: string | null; comment?: string | null;
+}
+
+/** Options of `pou.rungWith`. `autoDeclare: false` skips the implicit FB instance declaration. */
+interface RungOpts { number?: number; comment?: string | null; autoDeclare?: boolean }
+
 interface PouSpec { name: string; kind?: PouKind; lang?: Language; returnType?: string; vars?: TagSpec[] }
 
 declare class Pou {
@@ -70,9 +96,27 @@ declare class Pou {
   variable(tag: TagSpec): Pou;
   rung(...nodes: (LdNode | LdNode[])[]): Pou;
   rungWithComment(comment: string, ...nodes: (LdNode | LdNode[])[]): Pou;
+  /** Rung with an explicit rung number / comment / FB auto-declaration switch. */
+  rungWith(opts: RungOpts, ...nodes: (LdNode | LdNode[])[]): Pou;
   fbd(graph: FbdGraph): Pou;
   sfc(chart: SfcChart): Pou;
   st(source: string): Pou;
+  il(source: string): Pou;
+  /** Set the body verbatim, keeping the POU's declared language. */
+  body(body: PouBody): Pou;
+}
+
+interface DecompileOpts { emit_comments?: boolean; strict?: boolean }
+interface DecompileOutput {
+  snapshot_version: string; dialect: Dialect;
+  meta: { project: string; source_format: string; semantic_fingerprint: string; snapshot_id: string;
+    pou_count: number; global_tag_count: number; data_type_count: number; code_bytes: number; replay: string };
+  pous: { name: string; kind: PouKind; language: Language; body: string; builder: string; locals: number;
+    rungs: number; dead_rungs: number[]; dangling_pins: number; fb_instances: { name: string; fb_type: string }[] }[];
+  tags: { name: string; data_type: string; scope: VarScope; address: string | null; initial_value: string | null; retain: boolean }[];
+  /** Replayable builder code: `plc_eval(code)` rebuilds a project with the same semantic fingerprint. */
+  code: string;
+  loss_report: { fingerprint_exact: boolean; unsupported: { code: PlcErrorCode; path: string; reason: string }[]; not_preserved: string[] };
 }
 
 interface SaveOpts { format?: "plc.json" | "xml" | "st"; overwrite?: boolean }
@@ -82,6 +126,7 @@ declare class Project {
   constructor(opts: { name: string; dialect?: Dialect });
   readonly id: number; readonly name: string; readonly dialect: Dialect;
   globalTag(tag: TagSpec): Project;
+  dataType(def: DataTypeDef): Project;
   pou(spec: PouSpec | string): Pou;
   info(): { name: string; dialect: Dialect; global_tags: string[]; pous: { name: string; kind: PouKind; language: Language; revision: number }[] };
   /** Write `.plc.json` (lossless L0), `.xml` (PLCopen TC6) or `.st` inside the workspace. */
@@ -93,8 +138,8 @@ declare class Project {
   verifyIronPlc(): { available: boolean; passed: boolean | null; detail: string };
   sim(scenario: { pou: string; initial?: Record<string, boolean>; scans: unknown[]; dt_ms?: number }): unknown;
   render(opts?: { pou?: string; textMaxLines?: number }): unknown;
-  /** Lands in M12; currently throws TOOL_UNAVAILABLE. */
-  decompile(opts?: unknown): never;
+  /** Freeze and decompile into replayable builder code (§5.5). */
+  decompile(opts?: DecompileOpts): DecompileOutput;
 }
 
 declare const plc: {
