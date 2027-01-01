@@ -148,12 +148,16 @@
 ### 3.2 `.github/workflows/ci.yml` 升级
 
 保留现有全部检查项，新增：
-1. **`concurrency`**：
+1. **`concurrency`（吸取 `cadpeek` 2027-01-01 真实踩坑）**：
+   - **禁止**让 `main` 的多个 push 共用同一个 `group: ci-refs/heads/main`（GitHub 同组只保留“1 个在跑 + 1 个排队”，即便 `cancel-in-progress: false`，连续合入 PR 时中间的 `main` 仍会被挤掉变成 `cancelled`！）。
+   - 正确写法：PR 按 PR 号分组并允许新 push 取消旧跑；`main` push 按 `github.sha` / `github.run_id` 独立分组，永不相互挤压：
    ```yaml
    concurrency:
-     group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+     group: ci-${{ github.event.pull_request.number || github.sha || github.run_id }}
      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
    ```
+   - 同时保留 `merge_group:` 触发器（为后续开启 GitHub Merge Queue 避免“老基线 PR 绿灯合入后红 main”做好准备），并在 `rust-tests` 上跳过草稿 PR（`github.event_name != 'pull_request' || github.event.pull_request.draft == false`），防止半成品 push 占满并发。
+   - 所有架构/稳定性/路径过滤/基线棘轮一律做**硬失败（red gate）**，禁止只打 `warning` 放行过期白名单或高危变更（如 `cadpeek` 曾出现的 Stacked PR base / 过期 allowlist 回退口子）。
 2. **`static-gates` job（秒级先跑，先失败先反馈）**：
    - 现有 `verify_architecture_gates.py --self-test`、`--strict-ratchet`、`fetch_corpus.py --verify-manifest`、`corpus/tests`
    - **新增**：`verify_stability_locks.py --self-test` + `verify_stability_locks.py`、`verify_ci_path_filters.py --self-test` + `verify_ci_path_filters.py`、`python3 -m unittest discover -s scripts/ci/tests -v`
