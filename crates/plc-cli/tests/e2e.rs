@@ -1493,8 +1493,18 @@ fn warning_codes(summary: &Value) -> Vec<String> {
 fn simaticml_unlowered_bodies_survive_plcopen_l3_roundtrip() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cases = [
-        ("GRAPH", "<Graph><Sequence /></Graph>", "Sfc", "SIMATICML_NETWORK_UNSUPPORTED"),
-        ("FBD", "<FBD><Part /></FBD>", "Fbd", "SIMATICML_NETWORK_UNSUPPORTED"),
+        (
+            "GRAPH",
+            "<Graph><Sequence /></Graph>",
+            "Sfc",
+            "SIMATICML_NETWORK_UNSUPPORTED",
+        ),
+        (
+            "FBD",
+            "<FBD><Part /></FBD>",
+            "Fbd",
+            "SIMATICML_NETWORK_UNSUPPORTED",
+        ),
         (
             "STL",
             "<StatementList><StlStatement /></StatementList>",
@@ -1507,7 +1517,10 @@ fn simaticml_unlowered_bodies_survive_plcopen_l3_roundtrip() {
         fs::write(&source, simatic_block(block_lang, network)).expect("write SimaticML");
         let original = inspect(&source);
         // The importer stays honest: the body is not invented, the loss is reported.
-        assert!(warning_codes(&original).iter().any(|c| c == warning), "{original:#}");
+        assert!(
+            warning_codes(&original).iter().any(|c| c == warning),
+            "{original:#}"
+        );
         let src = pou(&original, "Net");
         assert_eq!(src["language"], language, "{original:#}");
         assert_eq!(src["canonical_text"], "(empty POU)", "{original:#}");

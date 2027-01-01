@@ -76,8 +76,16 @@ fn content_free_bodies_share_the_empty_pou_view() {
         ("Sfc", PouLanguage::Sfc, PouBody::Sfc(SfcChart::default())),
         ("Fbd", PouLanguage::Fbd, PouBody::Fbd(FbdGraph::default())),
         ("Ld", PouLanguage::Ld, PouBody::Ladder(vec![])),
-        ("Il", PouLanguage::Il, PouBody::InstructionList(String::new())),
-        ("St", PouLanguage::St, PouBody::StructuredText(" \n\t\n".into())),
+        (
+            "Il",
+            PouLanguage::Il,
+            PouBody::InstructionList(String::new()),
+        ),
+        (
+            "St",
+            PouLanguage::St,
+            PouBody::StructuredText(" \n\t\n".into()),
+        ),
         ("None", PouLanguage::Unknown, PouBody::Empty),
     ];
     let pous = cases.iter().map(|(n, l, b)| pou(n, *l, b.clone()));
@@ -102,8 +110,16 @@ fn bodies_with_content_are_not_folded() {
     };
     let snapshot = sem(vec![
         pou("Sfc", PouLanguage::Sfc, PouBody::Sfc(chart)),
-        pou("St", PouLanguage::St, PouBody::StructuredText("x := 1;".into())),
-        pou("Il", PouLanguage::Il, PouBody::InstructionList("LD A".into())),
+        pou(
+            "St",
+            PouLanguage::St,
+            PouBody::StructuredText("x := 1;".into()),
+        ),
+        pou(
+            "Il",
+            PouLanguage::Il,
+            PouBody::InstructionList("LD A".into()),
+        ),
     ]);
     assert_eq!(body_text(&view(&snapshot, "Sfc")), "sfc(1 nodes, 0 edges)");
     assert_eq!(body_text(&view(&snapshot, "St")), "x := 1;");
