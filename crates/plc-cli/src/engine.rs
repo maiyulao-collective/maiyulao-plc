@@ -23,6 +23,9 @@ use serde::Serialize;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
+
+use crate::trace::RequestTrace;
 
 /// Byte budget of the resident MCP snapshot cache (estimated resident size).
 pub const MCP_CACHE_BYTES: usize = plc_io::cache::DEFAULT_CACHE_BYTES;
@@ -165,17 +168,46 @@ impl Engine {
 
     /// Load + freeze `path`, or reuse the cached snapshot of identical bytes
     /// and options (a hit still charges the light cache-hit cost to `budget`).
+    #[cfg(test)]
     pub fn semir(
         &mut self,
         path: &Path,
         cfg: &LoadConfig,
         budget: &mut FuelBudget,
     ) -> Result<Arc<SemIR>, PlcError> {
-        let raw = read_source(path)?;
+        self.semir_traced(path, cfg, budget, &mut RequestTrace::disabled("semir"))
+    }
+
+    /// [`Engine::semir`] recording a `load` step (raw read) and a `cache` step
+    /// (`cache_hit`; a miss includes parse + freeze), plus the snapshot's
+    /// ledger lineage.
+    pub fn semir_traced(
+        &mut self,
+        path: &Path,
+        cfg: &LoadConfig,
+        budget: &mut FuelBudget,
+        trace: &mut RequestTrace,
+    ) -> Result<Arc<SemIR>, PlcError> {
+        let raw = trace.stage("load", budget, |_| read_source(path))?;
         let opts = cfg.opts_for(path, &raw);
-        self.cache
+        let before = (budget.remaining_steps, budget.max_bytes);
+        let (hits, start) = (self.cache.stats().hits, Instant::now());
+        let out = self
+            .cache
             .load_and_freeze(&raw, &opts, budget)
-            .map_err(|e| with_default_path(e, path))
+            .map_err(|e| with_default_path(e, path));
+        let hit = out.is_ok().then(|| self.cache.stats().hits > hits);
+        let detail = serde_json::json!({
+            "bytes": raw.len(),
+            "format": opts.format.map(|f| format!("{f:?}")),
+            "includes": if hit == Some(true) { "cache_hit" } else { "parse+freeze" },
+        });
+        let code = out.as_ref().err().map(|e| e.code);
+        trace.record_step("cache", start, hit, before, budget, code, detail);
+        if let Ok(sem) = &out {
+            trace.snapshot(sem);
+        }
+        out
     }
 
     #[cfg(test)]
@@ -204,15 +236,21 @@ fn with_default_path(e: PlcError, path: &Path) -> PlcError {
 
 /// `L0` load through `plc_io::load_project_ir_with_budget`, projected onto the
 /// legacy [`Project`] for the consumers that still take one (`diff_projects`,
-/// PLCopen / IR JSON export, ST export).
-pub fn load_project_view(
+/// PLCopen / IR JSON export, ST export), recording a `load` step and the
+/// import warnings as lineage.
+pub fn load_project_view_traced(
     path: &Path,
     cfg: &LoadConfig,
     budget: &mut FuelBudget,
+    trace: &mut RequestTrace,
 ) -> Result<Project, PlcError> {
-    load_project_ir_with_budget(path, &cfg.base_opts(), budget)
-        .map(|ir| ir.to_project())
-        .map_err(|e| with_default_path(e, path))
+    let proj = trace.stage("load", budget, |b| {
+        load_project_ir_with_budget(path, &cfg.base_opts(), b)
+            .map(|ir| ir.to_project())
+            .map_err(|e| with_default_path(e, path))
+    })?;
+    trace.nodes_of("load", &proj.warnings, "flagged");
+    Ok(proj)
 }
 
 // ---------------------------------------------------------------------------
@@ -294,8 +332,31 @@ pub fn warning_value(w: &DegradedEntry) -> serde_json::Value {
     })
 }
 
-pub fn summarize(sem: &SemIR, budget: &mut FuelBudget) -> Result<InspectSummary, PlcError> {
-    let view = render_semir_project(sem, &RenderOpts::default(), budget)?;
+/// Emit the structural marks of rendered views as `render` lineage.
+fn trace_marks(trace: &mut RequestTrace, views: &[ViewPou]) {
+    if !trace.records_nodes() {
+        return;
+    }
+    for view in views {
+        let marks = serde_json::to_value(&view.marks).unwrap_or_default();
+        for mark in marks.as_array().into_iter().flatten() {
+            let mut ev = crate::trace::NodeEvent::from_item(mark, "flagged");
+            ev.pou = Some(view.name.clone());
+            trace.node("render", ev);
+        }
+    }
+}
+
+/// Inspect summary of a frozen snapshot, recording a `render` step and the view marks.
+pub fn summarize_traced(
+    sem: &SemIR,
+    budget: &mut FuelBudget,
+    trace: &mut RequestTrace,
+) -> Result<InspectSummary, PlcError> {
+    let view = trace.stage("render", budget, |b| {
+        render_semir_project(sem, &RenderOpts::default(), b)
+    })?;
+    trace_marks(trace, &view.pous);
     let mut pous = Vec::with_capacity(view.pous.len());
     for v in view.pous {
         let (kind, var_count) = match sem.pou(&v.name) {
@@ -385,17 +446,19 @@ pub fn render_to_dir(
     pou_filter: Option<&str>,
     emit_png: bool,
     budget: &mut FuelBudget,
+    trace: &mut RequestTrace,
 ) -> Result<Vec<RenderFileReport>, PlcError> {
     fs::create_dir_all(out_dir).map_err(|e| io_err("create", out_dir, e))?;
     let opts = RenderOpts {
         png: emit_png,
         ..RenderOpts::default()
     };
-    let views: Vec<ViewPou> = match pou_filter {
-        Some(name) if sem.pou(name).is_none() => Vec::new(),
-        Some(name) => vec![render_semir_pou(sem, name, &opts, budget)?],
-        None => render_semir_project(sem, &opts, budget)?.pous,
-    };
+    let views: Vec<ViewPou> = trace.stage("render", budget, |b| match pou_filter {
+        Some(name) if sem.pou(name).is_none() => Ok(Vec::new()),
+        Some(name) => Ok(vec![render_semir_pou(sem, name, &opts, b)?]),
+        None => Ok(render_semir_project(sem, &opts, b)?.pous),
+    })?;
+    trace_marks(trace, &views);
     let mut reports = Vec::with_capacity(views.len());
     for view in views {
         let stem = sanitize_filename(&view.name);

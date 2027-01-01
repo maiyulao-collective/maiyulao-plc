@@ -6,22 +6,29 @@
 //! options (`dialect`, `strict_lossy`, `naming_profile`, `dt_ms`) are optional
 //! and default to the server-wide `--dialect` / `--strict-lossy` flags.
 //!
+//! Every tool call runs under its own [`RequestTrace`] (`transport =
+//! mcp_stdio`). `rmcp 3.17` exposes the request `_meta` through the
+//! [`RequestMetaObject`] extractor, so a W3C `_meta.traceparent` (SEP-414) is
+//! read and its trace id propagated; without a valid one a local trace id is
+//! minted. Logs go to stderr only: stdout is JSON-RPC, and the deprecated
+//! `notifications/message` log channel (SEP-2577) is not used.
+//!
 //! The server owns one bounded [`Engine`] (`SnapshotId` LRU of frozen `SemIR`),
 //! so consecutive `plc_inspect → plc_lint → plc_render → plc_sim_run` calls on
 //! the same unchanged file parse and freeze it once.
 
 use crate::engine::{
-    apply_dt_ms, export_st_report, load_project_view, parse_dialect, parse_naming_profile,
-    render_to_dir, scenario_error, summarize, Engine, InspectSummary, LoadConfig, RenderFileReport,
+    apply_dt_ms, export_st_report, load_project_view_traced, parse_dialect, parse_naming_profile,
+    render_to_dir, scenario_error, summarize_traced, Engine, InspectSummary, LoadConfig,
+    RenderFileReport,
 };
+use crate::trace::{RequestTrace, TraceCode};
 use plc_io::export_plcopen_xml;
 use plc_ir::{FuelBudget, SemIR};
 use plc_lint::{diff_projects, lint_semir, NamingProfile};
-use plc_sim::{
-    export_project_st_with_warnings, probe_ironplc, run_semir_scenario, verify_st_with_ironplc,
-    Scenario,
-};
+use plc_sim::{export_project_st_with_warnings, probe_ironplc, run_semir_scenario, Scenario};
 use rmcp::handler::server::wrapper::{Json, Parameters};
+use rmcp::model::RequestMetaObject;
 use rmcp::{schemars, tool, tool_router};
 use serde::Deserialize;
 use std::fs;
@@ -49,13 +56,34 @@ impl PlcMcpServer {
         path: &str,
         cfg: &LoadConfig,
         budget: &mut FuelBudget,
+        trace: &mut RequestTrace,
     ) -> Result<Arc<SemIR>, String> {
         // A poisoned lock only means another tool call panicked; the cache
         // holds immutable snapshots, so it stays consistent and is reused.
         let mut engine = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
         engine
-            .semir(Path::new(path), cfg, budget)
+            .semir_traced(Path::new(path), cfg, budget, trace)
             .map_err(|e| e.to_string())
+    }
+
+    /// Run one tool call under a request trace (SEP-414 `traceparent` from `_meta`).
+    fn traced<T>(
+        &self,
+        tool: &str,
+        meta: &RequestMetaObject,
+        f: impl FnOnce(&mut RequestTrace) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut trace = RequestTrace::begin(tool, "mcp_stdio", meta.get_traceparent());
+        let out = f(&mut trace);
+        match &out {
+            Ok(_) => trace.end(0, None, None),
+            Err(e) => {
+                let code = e.trace_code();
+                let exit = code.map_or(2, |c| u8::try_from(c.cli_exit_code()).unwrap_or(2));
+                trace.end(exit, code, Some(&format!("tool error: {e}")));
+            }
+        }
+        out
     }
 
     #[cfg(test)]
@@ -187,6 +215,11 @@ pub struct EvalParam {
     pub workspace_root: Option<String>,
 }
 
+/// Serialize a tool result as its JSON payload.
+fn to_json(v: impl serde::Serialize) -> Result<Json<serde_json::Value>, String> {
+    serde_json::to_value(v).map(Json).map_err(|e| e.to_string())
+}
+
 fn default_json_fmt() -> String {
     "json".to_string()
 }
@@ -207,13 +240,16 @@ impl PlcMcpServer {
     pub(crate) fn plc_inspect(
         &self,
         Parameters(p): Parameters<PathParam>,
+        meta: RequestMetaObject,
     ) -> Result<Json<InspectSummary>, String> {
-        let cfg = p.load.config(&self.defaults)?;
-        let mut budget = cfg.budget();
-        let sem = self.semir(&p.path, &cfg, &mut budget)?;
-        summarize(&sem, &mut budget)
-            .map(Json)
-            .map_err(|e| e.to_string())
+        self.traced("plc_inspect", &meta, |t| {
+            let cfg = p.load.config(&self.defaults)?;
+            let mut budget = cfg.budget();
+            let sem = self.semir(&p.path, &cfg, &mut budget, t)?;
+            summarize_traced(&sem, &mut budget, t)
+                .map(Json)
+                .map_err(|e| e.to_string())
+        })
     }
 
     #[tool(
@@ -223,15 +259,19 @@ impl PlcMcpServer {
     pub(crate) fn plc_lint(
         &self,
         Parameters(p): Parameters<LintParam>,
+        meta: RequestMetaObject,
     ) -> Result<Json<serde_json::Value>, String> {
-        let cfg = p.load.config(&self.defaults)?;
-        let profile = naming(p.naming_profile.as_deref())?;
-        let mut budget = cfg.budget();
-        let sem = self.semir(&p.path, &cfg, &mut budget)?;
-        let report = lint_semir(&sem, profile, &mut budget).map_err(|e| e.to_string())?;
-        serde_json::to_value(report)
-            .map(Json)
-            .map_err(|e| e.to_string())
+        self.traced("plc_lint", &meta, |t| {
+            let cfg = p.load.config(&self.defaults)?;
+            let profile = naming(p.naming_profile.as_deref())?;
+            let mut budget = cfg.budget();
+            let sem = self.semir(&p.path, &cfg, &mut budget, t)?;
+            let report = t
+                .stage("lint", &mut budget, |b| lint_semir(&sem, profile, b))
+                .map_err(|e| e.to_string())?;
+            t.nodes_of("lint", &report.findings, "flagged");
+            to_json(report)
+        })
     }
 
     #[tool(
@@ -241,16 +281,18 @@ impl PlcMcpServer {
     pub(crate) fn plc_diff(
         &self,
         Parameters(p): Parameters<DiffParam>,
+        meta: RequestMetaObject,
     ) -> Result<Json<serde_json::Value>, String> {
-        let cfg = p.load.config(&self.defaults)?;
-        let mut budget = cfg.budget();
-        let a = load_project_view(Path::new(&p.before), &cfg, &mut budget)
-            .map_err(|e| e.to_string())?;
-        let b =
-            load_project_view(Path::new(&p.after), &cfg, &mut budget).map_err(|e| e.to_string())?;
-        serde_json::to_value(diff_projects(&a, &b))
-            .map(Json)
-            .map_err(|e| e.to_string())
+        self.traced("plc_diff", &meta, |t| {
+            let cfg = p.load.config(&self.defaults)?;
+            let mut budget = cfg.budget();
+            let a = load_project_view_traced(Path::new(&p.before), &cfg, &mut budget, t)
+                .map_err(|e| e.to_string())?;
+            let b = load_project_view_traced(Path::new(&p.after), &cfg, &mut budget, t)
+                .map_err(|e| e.to_string())?;
+            let detail = serde_json::json!({"op": "diff"});
+            to_json(t.stage_ok("lint", detail, &budget, || diff_projects(&a, &b)))
+        })
     }
 
     #[tool(
@@ -260,19 +302,17 @@ impl PlcMcpServer {
     pub(crate) fn plc_render(
         &self,
         Parameters(p): Parameters<RenderParam>,
+        meta: RequestMetaObject,
     ) -> Result<Json<Vec<RenderFileReport>>, String> {
-        let cfg = p.load.config(&self.defaults)?;
-        let mut budget = cfg.budget();
-        let sem = self.semir(&p.input, &cfg, &mut budget)?;
-        render_to_dir(
-            &sem,
-            Path::new(&p.out_dir),
-            p.pou.as_deref(),
-            p.png,
-            &mut budget,
-        )
-        .map(Json)
-        .map_err(|e| e.to_string())
+        self.traced("plc_render", &meta, |t| {
+            let cfg = p.load.config(&self.defaults)?;
+            let mut budget = cfg.budget();
+            let sem = self.semir(&p.input, &cfg, &mut budget, t)?;
+            let out_dir = Path::new(&p.out_dir);
+            render_to_dir(&sem, out_dir, p.pou.as_deref(), p.png, &mut budget, t)
+                .map(Json)
+                .map_err(|e| e.to_string())
+        })
     }
 
     #[tool(
@@ -282,32 +322,42 @@ impl PlcMcpServer {
     pub(crate) fn plc_convert(
         &self,
         Parameters(p): Parameters<ConvertParam>,
+        meta: RequestMetaObject,
     ) -> Result<Json<serde_json::Value>, String> {
-        let cfg = p.load.config(&self.defaults)?;
-        let mut budget = cfg.budget();
-        let proj =
-            load_project_view(Path::new(&p.input), &cfg, &mut budget).map_err(|e| e.to_string())?;
-        let text = match p.to.to_ascii_lowercase().as_str() {
-            "json" => proj.to_canonical_json().map_err(|e| e.to_string())?,
-            "plcopen" | "xml" => export_plcopen_xml(&proj).map_err(|e| e.to_string())?,
-            other => return Err(format!("INVALID_ARGS: unsupported export format: {other}")),
-        };
-        fs::write(&p.output, text).map_err(|e| e.to_string())?;
-        Ok(Json(serde_json::json!({
-            "ok": true,
-            "output": p.output,
-            "warnings": proj.warnings.len(),
-        })))
+        self.traced("plc_convert", &meta, |t| {
+            let cfg = p.load.config(&self.defaults)?;
+            let mut budget = cfg.budget();
+            let proj = load_project_view_traced(Path::new(&p.input), &cfg, &mut budget, t)
+                .map_err(|e| e.to_string())?;
+            let fmt = p.to.to_ascii_lowercase();
+            let detail = serde_json::json!({ "format": fmt });
+            let text = t.stage_detail("export", detail, &mut budget, |_| match fmt.as_str() {
+                "json" => proj.to_canonical_json().map_err(|e| e.to_string()),
+                "plcopen" | "xml" => export_plcopen_xml(&proj).map_err(|e| e.to_string()),
+                other => Err(format!("INVALID_ARGS: unsupported export format: {other}")),
+            })?;
+            fs::write(&p.output, text).map_err(|e| e.to_string())?;
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "output": p.output,
+                "warnings": proj.warnings.len(),
+            })))
+        })
     }
 
     #[tool(
         name = "plc_sim_probe",
         description = "Probe host honestly for optional external IronPLC (ironplcc/ironplcvm) CLI binaries"
     )]
-    pub(crate) fn plc_sim_probe(&self) -> Result<Json<serde_json::Value>, String> {
-        serde_json::to_value(probe_ironplc())
-            .map(Json)
-            .map_err(|e| e.to_string())
+    pub(crate) fn plc_sim_probe(
+        &self,
+        meta: RequestMetaObject,
+    ) -> Result<Json<serde_json::Value>, String> {
+        self.traced("plc_sim_probe", &meta, |t| {
+            let budget = self.defaults.budget();
+            let null = serde_json::Value::Null;
+            to_json(t.stage_ok("ironplc", null, &budget, probe_ironplc))
+        })
     }
 
     #[tool(
@@ -317,26 +367,33 @@ impl PlcMcpServer {
     pub(crate) fn plc_export_st(
         &self,
         Parameters(p): Parameters<ExportStParam>,
+        meta: RequestMetaObject,
     ) -> Result<Json<serde_json::Value>, String> {
-        let cfg = p.load.config(&self.defaults)?;
-        let mut budget = cfg.budget();
-        let proj =
-            load_project_view(Path::new(&p.input), &cfg, &mut budget).map_err(|e| e.to_string())?;
-        let export = export_project_st_with_warnings(&proj);
-        let verify = p
-            .verify_ironplc
-            .then(|| verify_st_with_ironplc(&export.source));
-        if let Some(out) = &p.output {
-            fs::write(out, &export.source).map_err(|e| e.to_string())?;
-        }
-        let mut report =
-            export_st_report(&export, p.output.as_deref().map(Path::new), verify.as_ref());
-        if p.output.is_none() {
-            if let Some(obj) = report.as_object_mut() {
-                obj.insert("source".into(), serde_json::Value::String(export.source));
+        self.traced("plc_export_st", &meta, |t| {
+            let cfg = p.load.config(&self.defaults)?;
+            let mut budget = cfg.budget();
+            let proj = load_project_view_traced(Path::new(&p.input), &cfg, &mut budget, t)
+                .map_err(|e| e.to_string())?;
+            let null = serde_json::Value::Null;
+            let export = t.stage_ok("export", null, &budget, || {
+                export_project_st_with_warnings(&proj)
+            });
+            t.nodes_of("export", &export.warnings, "dropped");
+            let verify = p
+                .verify_ironplc
+                .then(|| crate::traced_ironplc(t, &budget, &export.source));
+            if let Some(out) = &p.output {
+                fs::write(out, &export.source).map_err(|e| e.to_string())?;
             }
-        }
-        Ok(Json(report))
+            let mut report =
+                export_st_report(&export, p.output.as_deref().map(Path::new), verify.as_ref());
+            if p.output.is_none() {
+                if let Some(obj) = report.as_object_mut() {
+                    obj.insert("source".into(), serde_json::Value::String(export.source));
+                }
+            }
+            Ok(Json(report))
+        })
     }
 
     #[tool(
@@ -346,29 +403,34 @@ impl PlcMcpServer {
     pub(crate) fn plc_sim_run(
         &self,
         Parameters(p): Parameters<SimRunParam>,
+        meta: RequestMetaObject,
     ) -> Result<Json<serde_json::Value>, String> {
-        let cfg = p.load.config(&self.defaults)?;
-        let mut scenario = match (&p.scenario_path, p.scenario) {
-            (Some(path), _) => {
-                crate::load_scenario_file(Path::new(path)).map_err(|e| format!("{e:#}"))?
-            }
-            (None, Some(value)) => serde_json::from_value::<Scenario>(value)
-                .map_err(|e| format!("INVALID_ARGS: invalid scenario: {e}"))?,
-            (None, None) => {
-                return Err(
-                    "INVALID_ARGS: either scenario_path or scenario must be provided".to_string(),
-                )
-            }
-        };
-        apply_dt_ms(&mut scenario, p.dt_ms).map_err(|e| e.to_string())?;
-        let mut budget = cfg.budget();
-        let sem = self.semir(&p.input, &cfg, &mut budget)?;
-        let report = run_semir_scenario(&sem, &scenario, &mut budget)
-            .map_err(|e| scenario_error(e).to_string())?;
-        serde_json::to_value(report)
-            .map(Json)
-            .map_err(|e| e.to_string())
+        self.traced("plc_sim_run", &meta, |t| {
+            let cfg = p.load.config(&self.defaults)?;
+            let mut scenario = match (&p.scenario_path, p.scenario) {
+                (Some(path), _) => {
+                    crate::load_scenario_file(Path::new(path)).map_err(|e| format!("{e:#}"))?
+                }
+                (None, Some(value)) => serde_json::from_value::<Scenario>(value)
+                    .map_err(|e| format!("INVALID_ARGS: invalid scenario: {e}"))?,
+                (None, None) => {
+                    let msg = "INVALID_ARGS: either scenario_path or scenario must be provided";
+                    return Err(msg.to_string());
+                }
+            };
+            apply_dt_ms(&mut scenario, p.dt_ms).map_err(|e| e.to_string())?;
+            let mut budget = cfg.budget();
+            let sem = self.semir(&p.input, &cfg, &mut budget, t)?;
+            let report = t
+                .stage("sim", &mut budget, |b| {
+                    run_semir_scenario(&sem, &scenario, b).map_err(scenario_error)
+                })
+                .map_err(|e| e.to_string())?;
+            crate::trace_sim(t, &report);
+            to_json(report)
+        })
     }
+
     #[tool(
         name = "plc_decompile",
         description = "Decompile a PLC file into replayable plc_stdlib.js builder code: returns {snapshot_version, dialect, meta, pous, tags, code, loss_report}; replaying code with plc_eval rebuilds the same SemIR semantic fingerprint (no byte/layout/comment fidelity claimed; non-replayable constructs are listed as UNSUPPORTED_CONSTRUCT)"
@@ -376,19 +438,25 @@ impl PlcMcpServer {
     pub(crate) fn plc_decompile(
         &self,
         Parameters(p): Parameters<DecompileParam>,
+        meta: RequestMetaObject,
     ) -> Result<Json<serde_json::Value>, String> {
-        let cfg = p.load.config(&self.defaults)?;
-        let defaults = plc_vm::DecompileOpts::default();
-        let opts = plc_vm::DecompileOpts {
-            emit_comments: p.emit_comments.unwrap_or(defaults.emit_comments),
-            strict: p.strict.unwrap_or(defaults.strict),
-        };
-        let mut budget = cfg.budget();
-        let sem = self.semir(&p.path, &cfg, &mut budget)?;
-        let out = plc_vm::decompile(&sem, &opts, &mut budget).map_err(|e| e.to_string())?;
-        serde_json::to_value(out)
-            .map(Json)
-            .map_err(|e| e.to_string())
+        self.traced("plc_decompile", &meta, |t| {
+            let cfg = p.load.config(&self.defaults)?;
+            let defaults = plc_vm::DecompileOpts::default();
+            let opts = plc_vm::DecompileOpts {
+                emit_comments: p.emit_comments.unwrap_or(defaults.emit_comments),
+                strict: p.strict.unwrap_or(defaults.strict),
+            };
+            let mut budget = cfg.budget();
+            let sem = self.semir(&p.path, &cfg, &mut budget, t)?;
+            let out = t
+                .stage("decompile", &mut budget, |b| {
+                    plc_vm::decompile(&sem, &opts, b)
+                })
+                .map_err(|e| e.to_string())?;
+            crate::vm::trace_decompile(t, &out);
+            to_json(out)
+        })
     }
 
     #[tool(
@@ -398,16 +466,18 @@ impl PlcMcpServer {
     pub(crate) fn plc_eval(
         &self,
         Parameters(p): Parameters<EvalParam>,
+        meta: RequestMetaObject,
     ) -> Result<Json<serde_json::Value>, String> {
-        let mut budget = self.defaults.budget();
-        let report = crate::vm::eval_source(
-            &p.source,
-            p.workspace_root.map(std::path::PathBuf::from),
-            &mut budget,
-        )
-        .map_err(|e| e.to_string())?;
-        serde_json::to_value(report)
-            .map(Json)
-            .map_err(|e| e.to_string())
+        self.traced("plc_eval", &meta, |t| {
+            let mut budget = self.defaults.budget();
+            let workspace = p.workspace_root.map(std::path::PathBuf::from);
+            let report = t
+                .stage("eval", &mut budget, |b| {
+                    crate::vm::eval_source(&p.source, workspace, b)
+                })
+                .map_err(|e| e.to_string())?;
+            crate::vm::trace_eval(t, &report);
+            to_json(report)
+        })
     }
 }
