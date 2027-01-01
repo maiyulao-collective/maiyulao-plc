@@ -132,3 +132,12 @@
   "notes": "No vendor IDE execution may be claimed without this receipt."
 }
 ```
+
+---
+
+## 七、已知外部裁判差异（`known_divergence`，不假报 `pass`）
+
+| Oracle ID | 规范条款 | 我们的实现（`plc-sim`） | 外部引擎（`ironplcvm` v0.267.0） | 实测证据与裁决 |
+|---|---|---|---|---|
+| `DIFF4_ton_zero_pt` | IEC 61131-3 §2.5.2.3.3 / §6.6.2.5 (`TON`, `PT = T#0ms`) | 扫描 1（`IN=TRUE`）`ET=0 >= PT=0` → **`Q=TRUE`**；扫描 2 `Q=TRUE`；扫描 3（`IN=FALSE`）`Q=FALSE`（`crates/plc-sim/src/fb.rs:344-345`） | 实测扫描 1：`Q_Out=FALSE, ET_Out=T#0ms`；扫描 2：`Q_Out=TRUE, ET_Out=T#0ms`；扫描 3：`Q_Out=FALSE, ET_Out=T#0ms`（上升沿首扫先置起点，下一拍才判 `ET >= PT`） | **不改 `plc-sim`，不假报 `pass`**。Beckhoff TwinCAT 与 IronPLC 官方文档均表述 `IN=TRUE` 且 `ET >= PT` 时 `Q=TRUE`；`maiyulao-plc-oracle` 保持 `fail` 如实暴露该 1 拍差异，待上游 `ironplcvm` 明确语义或后续在 `DialectProfile` 显式建模。 |
+
