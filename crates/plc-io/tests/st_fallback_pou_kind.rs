@@ -24,8 +24,14 @@ fn only_pou(p: &Project) -> (PouKind, &str) {
 
 fn assert_fallback_kind(src: &str, kind: PouKind, name: &str) {
     let p = import(src);
-    assert!(has_warning(&p, "ST_PARSE_WARNING"), "must take the fallback path");
-    assert!(!has_warning(&p, "ST_POU_KIND_DEFAULTED"), "kind was recognised");
+    assert!(
+        has_warning(&p, "ST_PARSE_WARNING"),
+        "must take the fallback path"
+    );
+    assert!(
+        !has_warning(&p, "ST_POU_KIND_DEFAULTED"),
+        "kind was recognised"
+    );
     assert_eq!(only_pou(&p), (kind, name));
 }
 
@@ -78,9 +84,8 @@ fn program_head_stays_program_without_default_warning() {
 
 #[test]
 fn access_modifiers_are_skipped_for_the_name() {
-    let src = format!(
-        "FUNCTION_BLOCK PUBLIC FB_Child EXTENDS FB_Base\n{BROKEN}\nEND_FUNCTION_BLOCK\n"
-    );
+    let src =
+        format!("FUNCTION_BLOCK PUBLIC FB_Child EXTENDS FB_Base\n{BROKEN}\nEND_FUNCTION_BLOCK\n");
     assert_fallback_kind(&src, PouKind::FunctionBlock, "FB_Child");
 }
 
@@ -96,7 +101,9 @@ fn non_identifier_name_keeps_kind_and_fallback_name() {
 fn keyword_prefix_or_other_head_defaults_with_warning() {
     assert_defaulted(&format!("FUNCTION_BLOCKX FB_A\n{BROKEN}\n"));
     assert_defaulted(&format!("PROGRAMS Main\n{BROKEN}\n"));
-    assert_defaulted(&format!("TYPE E : (A, B); END_TYPE\nFUNCTION_BLOCK FB_A\n{BROKEN}\n"));
+    assert_defaulted(&format!(
+        "TYPE E : (A, B); END_TYPE\nFUNCTION_BLOCK FB_A\n{BROKEN}\n"
+    ));
     assert_defaulted(&format!("VAR_GLOBAL g : INT; END_VAR\n{BROKEN}\n"));
     assert_defaulted(BROKEN);
     assert_defaulted(&format!("(* only a comment *)\n{{pragma}}\n{BROKEN}\n"));
