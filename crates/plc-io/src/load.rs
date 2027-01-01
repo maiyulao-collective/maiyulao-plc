@@ -932,8 +932,9 @@ fn twincat_overlay(text: &str, ir: &ProjIR, budget: &mut FuelBudget) -> Result<O
     Ok(ov)
 }
 
-/// SimaticML: `Engineering` / `DocumentInfo` and the block attributes
-/// (`MemoryLayout`, `Number`, `Namespace`, ...) the importer does not lower.
+/// SimaticML: `Engineering` / `DocumentInfo`, the block attributes
+/// (`MemoryLayout`, `Number`, `Namespace`, ...) the importer does not lower, and
+/// interface member `Remanence` as the tri-state retain flag.
 fn simaticml_overlay(
     text: &str,
     ir: &ProjIR,
@@ -990,9 +991,46 @@ fn simaticml_overlay(
         if !node.attrs.is_empty() || !node.children.is_empty() {
             po.bag.push(("simaticml:Block".into(), node));
         }
+        // Interface members in importer order (every section but `Return`,
+        // named members only): `Remanence` becomes the tri-state retain flag.
+        let sections = attrs
+            .and_then(|a| a.descendants().find(|n| n.tag_name().name() == "Sections"))
+            .or_else(|| {
+                named(block, "Interface")
+                    .next()
+                    .and_then(|i| i.descendants().find(|n| n.tag_name().name() == "Sections"))
+            });
+        let members = sections
+            .into_iter()
+            .flat_map(|s| named(s, "Section"))
+            .filter(|s| s.attribute("Name") != Some("Return"))
+            .flat_map(|s| named(s, "Member"))
+            .filter(|m| m.attribute("Name").is_some_and(|n| !n.trim().is_empty()));
+        for (vi, member) in members.enumerate() {
+            budget.consume(1, "simaticml member overlay")?;
+            let matches = pou
+                .variables
+                .get(vi)
+                .zip(member.attribute("Name"))
+                .is_some_and(|(v, n)| eq_name(&v.name, n));
+            po.vars.push(matches.then(|| TagOverlay {
+                retain: simatic_remanence(member.attribute("Remanence")),
+                bag: Vec::new(),
+            }));
+        }
         ov.pous.push(Some(po));
     }
     Ok(ov)
+}
+
+/// SimaticML `Remanence`: `Retain` / `NonRetain` are explicit, anything else
+/// (`SetInIDB`, absent) inherits the block / instance default.
+fn simatic_remanence(value: Option<&str>) -> FieldValue<bool> {
+    match value.map(str::trim) {
+        Some("Retain") => FieldValue::Explicit(true),
+        Some("NonRetain") => FieldValue::Explicit(false),
+        _ => FieldValue::Inherit,
+    }
 }
 
 #[cfg(test)]
