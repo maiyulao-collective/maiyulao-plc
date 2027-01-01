@@ -4,6 +4,31 @@
 //! capabilities (`plc-render`, `plc-lint`, `plc-sim`, exporters) operate solely
 //! on this model. Lossy conversions must attach [`ConversionWarning`] entries
 //! instead of silently dropping constructs.
+//!
+//! M10 layers the golden-spec IR stack on top of the legacy model:
+//! [`proj`] (`L0 ProjIR`), [`sem`] (`L1 SemIR`, built only by [`freeze`]),
+//! [`exec`] (`L2 ExecIR`, built only by [`lower_to_exec`]), plus [`ledger`],
+//! [`dialect`], [`ident`] and the single-source [`errors`] registry.
+
+pub mod dialect;
+pub mod errors;
+pub mod exec;
+pub mod ident;
+pub mod ledger;
+pub mod proj;
+pub mod sem;
+mod sha256;
+
+pub use dialect::{DialectMeta, DialectProfile};
+pub use errors::{PlcError, PlcErrorCode};
+pub use exec::{
+    lower_pou_to_exec, lower_to_exec, prescan, ExecIR, ExecPou, MemoryArena, PhysAddr,
+    PrescanReport, ScanState,
+};
+pub use ident::IdentKey;
+pub use ledger::{DegradedEntry, FuelBudget, LedgerMode, LossyKind, LossyLedger, SnapshotId};
+pub use proj::{FieldValue, ProjIR, ProjPou, ProjTag, RawNode, UnknownAttrBag};
+pub use sem::{freeze, freeze_incremental, FreezeOpts, PouId, SemIR, SemPou, SemTag};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -645,7 +670,7 @@ pub fn base_tag_name(operand: &str) -> Option<String> {
     }
 }
 
-const IEC_KEYWORDS: &[&str] = &[
+pub(crate) const IEC_KEYWORDS: &[&str] = &[
     "PROGRAM",
     "END_PROGRAM",
     "FUNCTION",
