@@ -14,10 +14,12 @@ project:
 build:
   p.globalTag({name,type,scope?,address?,init?,comment?,retain?})
   u = p.pou({name,kind?,lang?,returnType?,vars?})  kind: program|function|function_block
+  p.dataType({name,base_type,fields?})
   u.variable(tag)  u.rung(...nodes)  u.rungWithComment(text,...nodes)
-  u.st(src)  u.fbd({nodes,edges})  u.sfc({steps,transitions})
-  plc.ld.xic|xio|xicp|xicn|ote|otn|otl|otu(tag)  plc.ld.series|parallel(...)
-  plc.fb.ton|tof|tp|ctu|ctd|rs|sr(instance,{pin:operand})  ([..] = series)
+  u.rungWith({number?,comment?,autoDeclare?},...nodes)
+  u.st(src)  u.il(src)  u.fbd({nodes,edges})  u.sfc({steps,transitions})  u.body(raw)
+  plc.ld.xic|xio|xicp|xicn|ote|otn|otl|otu(tag,id?)  plc.ld.series|parallel(...)  plc.ld.empty()
+  plc.fb.ton|tof|tp|ctu|ctd|rs|sr(instance,{pin:operand},id?)  ([..] = series)
 io (paths relative to the mounted workspace):
   plc.open(path,{dialect?,strictLossy?})  .plc.json/.xml/.L5X/.st/.TcPOU
   p.save(path,{format?,overwrite?})  .plc.json|.xml|.st
@@ -28,7 +30,7 @@ sim:
   p.sim({pou,initial?,scans:[{inputs,expect,dt_ms?}],dt_ms?})
 view:
   p.render({pou?,textMaxLines?}) -> svg + layout + text per POU
-  p.decompile() -> TOOL_UNAVAILABLE until M12
+  p.decompile({strict?}) -> {code,loss_report,...}; plc_eval(code) rebuilds same fingerprint
 ";
 
 #[cfg(test)]

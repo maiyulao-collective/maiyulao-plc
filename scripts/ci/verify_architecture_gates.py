@@ -7,16 +7,16 @@ Eight red lines:
   G2 XML / L5X / ST parsing libraries only inside plc-io.
   G3 qa_agent_vm / swc only inside crates/plc-vm/src/engine.rs.
   G4 non-test code never unwraps / expects / silently defaults a FieldValue.
-  G5 public recursion / expansion / simulation entry points take `&mut FuelBudget`.
+  G5 public recursion / expansion / simulation / decompile entry points take `&mut FuelBudget`.
   G6 plc-ir never touches std::fs / std::process / std::time::{Instant, SystemTime}.
   G7 plc-lint / plc-sim / plc-render public API never mentions ProjIR, and production
      code has no bare `.unwrap()` / `.expect(`.
   G8 deterministic-output code (plc-ir, ledgers, SMT, decompile, exporters, renderers)
      never uses unordered HashMap / HashSet.
 
-Legacy debt of crates not yet migrated in Wave 2 is frozen in LEGACY_ALLOWLIST as a
-ratchet: counts may only go down (a higher count fails), and crates/plc-ir must pass
-with zero exemptions. Pure standard library, no third-party imports.
+LEGACY_ALLOWLIST is the ratchet for frozen legacy debt: counts may only go down (a
+higher count fails) and crates/plc-ir can never be exempted. Since M12b it is empty:
+the whole workspace passes with zero exemptions. Pure standard library, no third-party imports.
 
 Usage:
   python3 scripts/ci/verify_architecture_gates.py            # run the gates
@@ -52,7 +52,7 @@ VM_ENGINE = "crates/plc-vm/src/engine.rs"
 BUDGET_ENTRY_RE = re.compile(
     r"^(freeze|freeze_\w+|lower_\w+|expand\w*|unfold\w*|inline_\w+|simulate\w*|sim_run\w*|"
     r"run_scan\w*|run_\w*scenario\w*|scan|scan_cycle\w*|step|prescan\w*|eval_pous?|eval_rung\w*|"
-    r"traverse\w*|walk_\w+|recurse\w*)$"
+    r"traverse\w*|walk_\w+|recurse\w*|decompile\w*)$"
 )
 # G6
 WASM_FORBIDDEN = (
@@ -85,11 +85,8 @@ FIELD_DEFAULT_RE = re.compile(r"\.\s*(unwrap|expect|unwrap_or|unwrap_or_default|
 #   * entries under crates/plc-ir/ are forbidden (zero exemptions).
 # ---------------------------------------------------------------------------
 LEGACY_ALLOWLIST: dict[tuple[str, str], int] = {
-    # BEGIN LEGACY_ALLOWLIST (tightened after Wave 2 merge)
-    # plc-sim thin compatibility shim `run_ld_scenario` kept only for
-    # `plc-cli/src/main.rs:224`. Remove and tighten to {} in M12 once plc-cli
-    # switches to `run_semir_scenario` / `run_ld_scenario_budgeted`.
-    ("G5", "crates/plc-sim/src/lib.rs"): 1,
+    # BEGIN LEGACY_ALLOWLIST (empty since M12b: the last shim `plc_sim::run_ld_scenario`
+    # was removed; every crate passes with zero frozen exemptions — keep it empty)
     # END LEGACY_ALLOWLIST
 }
 
@@ -457,6 +454,10 @@ def self_test() -> int:
         ("crates/plc-lint/src/smt.rs", "use std::collections::HashMap;", ["G8"]),
         ("crates/plc-lint/src/lib.rs", "use std::collections::HashMap;", []),
         ("crates/plc-lint/src/a.rs", "fn f<'a>(x: &'a str) -> char { 'x' }", []),
+        ("crates/plc-vm/src/decompiler.rs", "use std::collections::HashSet;", ["G8"]),
+        ("crates/plc-vm/src/decompiler.rs", "pub fn decompile(s: &SemIR, o: &DecompileOpts) -> R { }", ["G5"]),
+        ("crates/plc-vm/src/decompiler.rs", "pub fn decompile(s: &SemIR, o: &DecompileOpts, b: &mut FuelBudget) -> R { }", []),
+        ("crates/plc-sim/src/lib.rs", "pub fn run_ld_scenario(p: &Project, s: &Scenario) -> R { }", ["G5"]),
     ]
     failures = 0
     for rel, src, expected in cases:
@@ -479,6 +480,9 @@ def self_test() -> int:
     if evaluate(pv, {("G7", "crates/plc-ir/src/a.rs"): 5}, False, quiet=True) != 1:
         failures += 1
         print("[SELF-TEST FAIL] plc-ir exemption must fail")
+    if LEGACY_ALLOWLIST:
+        failures += 1
+        print(f"[SELF-TEST FAIL] LEGACY_ALLOWLIST must stay empty since M12b: {sorted(LEGACY_ALLOWLIST)}")
     print(f"self-test: {'FAILED' if failures else 'OK'} ({len(cases)} detector cases)")
     return 1 if failures else 0
 

@@ -1,6 +1,8 @@
 //! Official `rmcp` stdio MCP server (`docs/ARCHITECTURE_SPEC_V1.md` §7.3).
 //!
-//! The 8 atomic tools keep their names and their original parameters; Wave 2
+//! The 8 atomic tools keep their names and their original parameters, plus
+//! `plc_decompile` (pure Rust, always available) and `plc_eval` (pinned JS VM
+//! with the `js-vm` feature, honest `TOOL_UNAVAILABLE` without). Wave 2
 //! options (`dialect`, `strict_lossy`, `naming_profile`, `dt_ms`) are optional
 //! and default to the server-wide `--dialect` / `--strict-lossy` flags.
 //!
@@ -160,6 +162,29 @@ pub struct SimRunParam {
     pub dt_ms: Option<u64>,
     #[serde(flatten)]
     pub load: LoadParams,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DecompileParam {
+    /// Input PLC file (IR JSON / PLCopen XML / L5X / ST / TwinCAT).
+    pub path: String,
+    /// Fail with `UNSUPPORTED_CONSTRUCT` instead of listing non-replayable constructs.
+    #[serde(default)]
+    pub strict: Option<bool>,
+    /// Carry rung comments into the code (default `true`; not part of the fingerprint).
+    #[serde(default)]
+    pub emit_comments: Option<bool>,
+    #[serde(flatten)]
+    pub load: LoadParams,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EvalParam {
+    /// JS/TS build script (a function body; `globalThis.plc` is preloaded).
+    pub source: String,
+    /// The only directory `plc.open` / `p.save` may access (omitted: no file access).
+    #[serde(default)]
+    pub workspace_root: Option<String>,
 }
 
 fn default_json_fmt() -> String {
@@ -340,6 +365,47 @@ impl PlcMcpServer {
         let sem = self.semir(&p.input, &cfg, &mut budget)?;
         let report = run_semir_scenario(&sem, &scenario, &mut budget)
             .map_err(|e| scenario_error(e).to_string())?;
+        serde_json::to_value(report)
+            .map(Json)
+            .map_err(|e| e.to_string())
+    }
+    #[tool(
+        name = "plc_decompile",
+        description = "Decompile a PLC file into replayable plc_stdlib.js builder code: returns {snapshot_version, dialect, meta, pous, tags, code, loss_report}; replaying code with plc_eval rebuilds the same SemIR semantic fingerprint (no byte/layout/comment fidelity claimed; non-replayable constructs are listed as UNSUPPORTED_CONSTRUCT)"
+    )]
+    pub(crate) fn plc_decompile(
+        &self,
+        Parameters(p): Parameters<DecompileParam>,
+    ) -> Result<Json<serde_json::Value>, String> {
+        let cfg = p.load.config(&self.defaults)?;
+        let defaults = plc_vm::DecompileOpts::default();
+        let opts = plc_vm::DecompileOpts {
+            emit_comments: p.emit_comments.unwrap_or(defaults.emit_comments),
+            strict: p.strict.unwrap_or(defaults.strict),
+        };
+        let mut budget = cfg.budget();
+        let sem = self.semir(&p.path, &cfg, &mut budget)?;
+        let out = plc_vm::decompile(&sem, &opts, &mut budget).map_err(|e| e.to_string())?;
+        serde_json::to_value(out)
+            .map(Json)
+            .map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "plc_eval",
+        description = "Run a JS/TS build script in the sandboxed plc VM (globalThis.plc SDK, no network/subprocess, fuel + timeout + return cap) and return {value, logs, return_bytes, projects[{id, name, dialect, semantic_fingerprint}]}; needs a build with the js-vm feature, otherwise fails honestly with TOOL_UNAVAILABLE"
+    )]
+    pub(crate) fn plc_eval(
+        &self,
+        Parameters(p): Parameters<EvalParam>,
+    ) -> Result<Json<serde_json::Value>, String> {
+        let mut budget = self.defaults.budget();
+        let report = crate::vm::eval_source(
+            &p.source,
+            p.workspace_root.map(std::path::PathBuf::from),
+            &mut budget,
+        )
+        .map_err(|e| e.to_string())?;
         serde_json::to_value(report)
             .map(Json)
             .map_err(|e| e.to_string())

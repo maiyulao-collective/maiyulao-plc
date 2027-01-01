@@ -2,7 +2,7 @@
 
 用假的 ``maiyulao-plc`` / ``ironplcc`` / ``ironplcvm`` 脚本（Python 写的可执行文件）
 驱动真实的子进程路径：超时、panic、结构化拒收、账本守恒、往返比对、L4 可用性与
-L5 pending 的诚实口径、报告确定性。
+L5 反编译回放（有无 js-vm 两种口径）、报告确定性。
 
 运行：python3 -m unittest discover -s corpus/tests -v
 """
@@ -36,6 +36,8 @@ if argv == ["--version"]:
     print("maiyulao-plc 0.0.0-fake"); sys.exit(0)
 cmd = argv[0]
 src = pathlib.Path(argv[1])
+JS_VM = pathlib.Path(sys.argv[0]).with_name("JSVM").exists()
+FP = "ab" * 32
 text = src.read_text(encoding="utf-8", errors="replace")
 def summary(t):
     s = {"name": "p", "source_format": "Fake", "global_tag_count": 1, "pou_count": 1,
@@ -57,6 +59,27 @@ if "REJECT" in text:
     sys.stderr.write("error: failed to load %s: parse error\n" % src); sys.exit(2)
 if cmd == "inspect":
     print(json.dumps(summary(text))); sys.exit(0)
+if cmd == "eval":
+    if not JS_VM:
+        sys.stderr.write("error: failed to evaluate %s: TOOL_UNAVAILABLE: plc_eval needs the JS VM\n" % src); sys.exit(2)
+    if "EVAL_CRASH" in text:
+        sys.stderr.write("thread 'main' panicked at crates/plc-vm/src/engine.rs:1:1:\nboom\n"); sys.exit(101)
+    if text.startswith("return 1;"):
+        print(json.dumps({"value": 1, "logs": [], "return_bytes": 1, "projects": []})); sys.exit(0)
+    fp = "cd" * 32 if "MISMATCH" in text else FP
+    print(json.dumps({"value": {"id": 1}, "logs": [], "return_bytes": 9,
+                      "projects": [{"id": 1, "name": "p", "dialect": "iec_strict", "semantic_fingerprint": fp, "freeze_error": None}]}))
+    sys.exit(0)
+if cmd == "decompile":
+    if "DECOMPILE_FAIL" in text:
+        sys.stderr.write("error: failed to decompile %s: BUDGET_EXCEEDED: decompile\n" % src); sys.exit(2)
+    code = "const p = new plc.Project({ name: 'p' });\n" + ("// MISMATCH\n" if "MISMATCH" in text else "") + ("// EVAL_CRASH\n" if "EVAL_CRASH" in text else "") + "return { id: p.id };\n"
+    pathlib.Path(argv[argv.index("-o") + 1]).write_text(code, encoding="utf-8")
+    unsupported = [{"code": "UNSUPPORTED_CONSTRUCT", "path": "project", "reason": "x"}] if "MISMATCH" in text else []
+    print(json.dumps({"snapshot_version": "maiyulao-plc/decompile/v1", "dialect": "iec_strict",
+                      "meta": {"semantic_fingerprint": FP}, "pous": [], "tags": [], "code": code,
+                      "loss_report": {"fingerprint_exact": not unsupported, "unsupported": unsupported, "not_preserved": []}}))
+    sys.exit(0)
 out = pathlib.Path(argv[argv.index("-o") + 1])
 if cmd == "convert":
     out.write_text(text + "\nROUNDTRIPPED\n", encoding="utf-8"); print("{}"); sys.exit(0)
@@ -171,17 +194,59 @@ class GatesHarness(unittest.TestCase):
 
     # ------------------------------------------------------------------- L5
 
-    def test_l5_is_pending_never_pass(self) -> None:
+    def enable_js_vm(self) -> None:
+        (self.cli.parent / "JSVM").write_text("", encoding="utf-8")
+
+    def test_l5_without_js_vm_reports_decompiled_no_js_vm_never_pass(self) -> None:
         self.add("a.st", "x")
         self.add("b.xml", "<project/>")
-        _, rep, _, _ = self.run_main()
-        self.assertEqual(rep["gates"]["L5"]["status"], "pending_m12_decompiler")
-        self.assertFalse(rep["gates"]["L5"]["available"])
-        for f in rep["files"]:
-            self.assertEqual(f["L5"]["status"], "pending_m12_decompiler")
-            self.assertFalse(f["L5"]["available"])
-        self.assertEqual(rep["summary"]["L5"], {"pending_m12_decompiler": 2})
+        self.add("c.st", "REJECT")
+        code, rep, _, _ = self.run_main("--strict")
+        self.assertEqual(code, rg.EXIT_OK)
+        g = rep["gates"]["L5"]
+        self.assertTrue(g["available"])
+        self.assertFalse(g["js_vm"])
+        self.assertEqual(g["probe"], {"js_vm": False, "probe": "tool_unavailable"})
+        for fid in ("fixtures/a.st", "fixtures/b.xml"):
+            l5 = self.file(rep, fid)["L5"]
+            self.assertEqual(l5["status"], "decompiled_no_js_vm")
+            self.assertFalse(l5["replayed"])
+            self.assertEqual(l5["fingerprint"], "ab" * 32)
+            self.assertTrue(l5["fingerprint_exact_claimed"])
+            self.assertEqual(l5["method"], "decompile_eval_fingerprint")
+        self.assertEqual(self.file(rep, "fixtures/c.st")["L5"]["status"], "skipped")
+        self.assertEqual(rep["summary"]["L5"], {"decompiled_no_js_vm": 2, "skipped": 1})
         self.assertNotIn("pass", rep["summary"]["L5"])
+
+    def test_l5_full_roundtrip_with_js_vm(self) -> None:
+        self.enable_js_vm()
+        self.add("a.st", "x")
+        self.add("m.st", "MISMATCH")
+        self.add("d.st", "DECOMPILE_FAIL")
+        self.add("e.st", "EVAL_CRASH")
+        code, rep, _, _ = self.run_main()
+        self.assertEqual(code, rg.EXIT_OK)  # L5 不是默认硬门禁
+        self.assertTrue(rep["gates"]["L5"]["js_vm"])
+        ok = self.file(rep, "fixtures/a.st")["L5"]
+        self.assertEqual(ok["status"], "pass")
+        self.assertTrue(ok["replayed"])
+        self.assertEqual(ok["replayed_fingerprint"], ok["fingerprint"])
+        mm = self.file(rep, "fixtures/m.st")["L5"]
+        self.assertEqual((mm["status"], mm["stage"], mm["outcome"]), ("fail", "compare", "fingerprint_mismatch"))
+        self.assertFalse(mm["fingerprint_exact_claimed"])
+        self.assertEqual(mm["unsupported_count"], 1)
+        df = self.file(rep, "fixtures/d.st")["L5"]
+        self.assertEqual((df["status"], df["stage"], df["exit_code"]), ("fail", "decompile", 2))
+        self.assertIn("BUDGET_EXCEEDED", df["detail"])
+        self.assertNotIn(str(self.root), df["detail"])
+        ec = self.file(rep, "fixtures/e.st")["L5"]
+        self.assertEqual((ec["status"], ec["stage"], ec["outcome"]), ("fail", "eval", "panic"))
+        self.assertEqual(rep["summary"]["L5"], {"fail": 3, "pass": 1})
+        # --strict 把 L5 失败计入退出码。
+        code, rep, _, _ = self.run_main("--strict")
+        self.assertEqual(code, rg.EXIT_GATE_FAILED)
+        self.assertIn({"file": "fixtures/m.st", "gate": "L5", "outcome": "fingerprint_mismatch"}, rep["failures"])
+        self.assertIn("L5", rep["config"]["hard_gates"])
 
     # ------------------------------------------------------------------- L4
 

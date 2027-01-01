@@ -578,7 +578,7 @@ pub struct ScenarioReport {
     #[serde(default)]
     pub warnings: Vec<String>,
     /// Dialect whose scan semantics were applied (`None` for the legacy
-    /// dialect-less `run_ld_scenario` engine).
+    /// dialect-less `run_ld_scenario_budgeted` engine).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialect: Option<DialectProfile>,
     /// What the cycle-0 `prescan(dialect)` did (`ExecIR` engine only).
@@ -726,23 +726,6 @@ pub(crate) fn scenario_static_warnings(
     warnings
 }
 
-/// Execute a multi-scan stimulus scenario against one Ladder POU with a
-/// default [`FuelBudget`].
-///
-/// **Compatibility shim** kept so existing callers (`plc-cli sim-run` /
-/// `plc_sim_run`) keep compiling unchanged; it only forwards to
-/// [`run_ld_scenario_budgeted`] with `FuelBudget::default()`. New code must
-/// call [`run_semir_scenario`] (or at least [`run_ld_scenario_budgeted`]) with
-/// the request's own budget. Removing this shim is the last step of the
-/// Wave 2 G5 migration (it is the only remaining `run_*scenario` entry point
-/// without `&mut FuelBudget`).
-pub fn run_ld_scenario(
-    project: &Project,
-    scenario: &Scenario,
-) -> Result<ScenarioReport, ScenarioError> {
-    run_ld_scenario_budgeted(project, scenario, &mut FuelBudget::default())
-}
-
 /// Execute a multi-scan stimulus scenario against one Ladder POU.
 ///
 /// Every scan: advance the virtual clock by the scan's `dt_ms` (scenario
@@ -787,7 +770,7 @@ pub fn run_ld_scenario_budgeted(
     );
     if scenario.scans.iter().any(|s| !s.async_inputs.is_empty()) {
         warnings.push(
-            "async_inputs (Logix asynchronous mid-scan I/O) are ignored by run_ld_scenario; use run_semir_scenario with the rockwell_logix dialect".to_string(),
+            "async_inputs (Logix asynchronous mid-scan I/O) are ignored by run_ld_scenario_budgeted; use run_semir_scenario with the rockwell_logix dialect".to_string(),
         );
     }
 
@@ -2190,7 +2173,8 @@ mod tests {
             ],
             ..Scenario::default()
         };
-        let report = run_ld_scenario(&project, &scenario).unwrap();
+        let report =
+            run_ld_scenario_budgeted(&project, &scenario, &mut FuelBudget::default()).unwrap();
         assert!(report.passed, "{report:?}");
         assert_eq!(report.failed_scan, None);
         assert_eq!(report.traces.len(), 3);
@@ -2219,7 +2203,8 @@ mod tests {
             ],
             ..Scenario::default()
         };
-        let report = run_ld_scenario(&project, &scenario).unwrap();
+        let report =
+            run_ld_scenario_budgeted(&project, &scenario, &mut FuelBudget::default()).unwrap();
         assert!(report.passed, "{report:?}");
     }
 
@@ -2244,7 +2229,8 @@ mod tests {
             ],
             ..Scenario::default()
         };
-        let report = run_ld_scenario(&project, &scenario).unwrap();
+        let report =
+            run_ld_scenario_budgeted(&project, &scenario, &mut FuelBudget::default()).unwrap();
         assert!(report.passed, "{report:?}");
     }
 
@@ -2262,7 +2248,8 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let report = run_ld_scenario(&project, &scenario).unwrap();
+        let report =
+            run_ld_scenario_budgeted(&project, &scenario, &mut FuelBudget::default()).unwrap();
         assert!(!report.passed);
         assert_eq!(report.failed_scan, Some(2));
         assert_eq!(report.mismatches.len(), 2);
@@ -2293,7 +2280,7 @@ mod tests {
             ..Scenario::default()
         };
         assert_eq!(
-            run_ld_scenario(&project, &missing),
+            run_ld_scenario_budgeted(&project, &missing, &mut FuelBudget::default()),
             Err(ScenarioError::PouNotFound("Nope".into()))
         );
         let st = Scenario {
@@ -2303,7 +2290,7 @@ mod tests {
             ..Scenario::default()
         };
         assert!(matches!(
-            run_ld_scenario(&project, &st),
+            run_ld_scenario_budgeted(&project, &st, &mut FuelBudget::default()),
             Err(ScenarioError::NotLadder { .. })
         ));
     }

@@ -9,14 +9,22 @@
 //!   access, and file I/O restricted to the mounted workspace root through
 //!   [`check_save_path`]. Every eval is metered by `&mut FuelBudget`, a
 //!   wall-clock timeout and a return-body byte cap.
+//! * [`decompile`] turns a frozen `SemIR` back into replayable `plc.*`
+//!   builder code whose `plc_eval` replay reproduces the same
+//!   `semantic_fingerprint()` (§5.5); it is pure Rust and needs no JS engine.
 //! * [`DTS`] (`plc_compiler.d.ts`) is the single TS declaration source; [`HELP`]
 //!   is the <= 2 KiB `plc.help()` catalog.
 
+pub mod decompiler;
 mod engine;
 mod help_catalog;
 pub mod host;
 pub mod sandbox;
 
+pub use decompiler::{
+    decompile, DecompileMeta, DecompileOpts, DecompileOutput, DecompiledPou, DecompiledTag,
+    FbInstance, LossReport, UnsupportedEntry, DECOMPILE_SNAPSHOT_VERSION,
+};
 pub use help_catalog::{HELP, HELP_MAX_BYTES};
 pub use host::{EvalOutput, PlcVmHost, VmConfig, HOST_METHODS};
 pub use sandbox::{check_save_path, PathAccess};
@@ -46,6 +54,11 @@ mod tests {
             "fbd(",
             "sfc(",
             "st(",
+            "il(",
+            "body(",
+            "rungWith(",
+            "dataType(",
+            "empty(",
             "ton(",
             "tof(",
             "tp(",

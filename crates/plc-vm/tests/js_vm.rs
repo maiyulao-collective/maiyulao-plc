@@ -1,8 +1,11 @@
 //! End-to-end `plc_eval` tests through the pinned JS VM (`--features js-vm`).
 #![cfg(feature = "js-vm")]
 
-use plc_ir::{FuelBudget, PlcError, PlcErrorCode};
-use plc_vm::{EvalOutput, PlcVmHost, VmConfig, DTS, HELP_MAX_BYTES};
+mod common;
+
+use common::{frozen, logix_mixed, s7_ladder};
+use plc_ir::{freeze, FreezeOpts, FuelBudget, PlcError, PlcErrorCode, ProjIR, SemIR};
+use plc_vm::{decompile, DecompileOpts, EvalOutput, PlcVmHost, VmConfig, DTS, HELP_MAX_BYTES};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -101,16 +104,16 @@ fn lint_sim_render_smt_run_through_semir_bridge() {
 }
 
 #[test]
-fn host_errors_are_catchable_plc_errors_and_decompile_is_honest() {
+fn host_errors_are_catchable_plc_errors() {
     let mut h = host(None);
     let v = ok(
         &mut h,
         &format!(
-            "{MOTOR}\nlet a, b; try {{ p.decompile(); }} catch (e) {{ a = e.code; }}\n\
+            "{MOTOR}\nlet a, b; try {{ p.decompile({{ strict: 'yes' }}); }} catch (e) {{ a = e.code; }}\n\
              try {{ p.exportSmt('Nope'); }} catch (e) {{ b = e.code; }}\nreturn [a, b];"
         ),
     );
-    assert_eq!(v, json!(["TOOL_UNAVAILABLE", "INVALID_ARGS"]));
+    assert_eq!(v, json!(["INVALID_ARGS", "INVALID_ARGS"]));
     assert_eq!(
         code(eval(&mut h, "p.decompile()")),
         PlcErrorCode::ParseError
@@ -237,4 +240,179 @@ fn return_body_is_capped() {
     );
     let out = eval(&mut h, "return 'x'.repeat(10)").unwrap();
     assert!(out.return_bytes <= 256);
+}
+
+// ---------------------------------------------------------------------------
+// L5 round trip: SemIR -> decompile().code -> plc_eval -> freeze -> same
+// semantic_fingerprint() (docs/ARCHITECTURE_SPEC_V1.md §5.5 / §8.2 L5).
+// ---------------------------------------------------------------------------
+
+/// Replay decompiled code in a fresh VM and freeze the rebuilt project.
+fn replay(code_text: &str) -> SemIR {
+    let mut h = host(None);
+    let v = ok(&mut h, code_text);
+    let id = v["id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("replay returned {v}"));
+    let doc = h.document(id).unwrap_or_else(|| panic!("no document {id}"));
+    match freeze(doc, &FreezeOpts::default(), &mut FuelBudget::default()) {
+        Ok(s) => s,
+        Err(e) => panic!("freeze of replayed project failed: {e}"),
+    }
+}
+
+/// Full L5 hop twice: fingerprints identical and the second decompile is a fixpoint.
+fn assert_l5_roundtrip(sem: &SemIR) -> plc_vm::DecompileOutput {
+    let out = decompile(sem, &DecompileOpts::default(), &mut FuelBudget::default())
+        .unwrap_or_else(|e| panic!("decompile failed: {e}"));
+    assert!(out.loss_report.fingerprint_exact, "{:?}", out.loss_report);
+    let again = replay(&out.code);
+    assert_eq!(
+        again.semantic_fingerprint(),
+        sem.semantic_fingerprint(),
+        "L5 fingerprint mismatch for `{}`; code:\n{}",
+        sem.name(),
+        out.code
+    );
+    assert_eq!(again.dialect(), sem.dialect());
+    let out2 = decompile(
+        &again,
+        &DecompileOpts::default(),
+        &mut FuelBudget::default(),
+    )
+    .unwrap_or_else(|e| panic!("second decompile failed: {e}"));
+    assert_eq!(out2.code, out.code, "decompile must reach a fixpoint");
+    out
+}
+
+fn sem_of(ir: &ProjIR) -> SemIR {
+    frozen(ir)
+}
+
+#[test]
+fn l5_roundtrip_s7_ladder_seal_in_fbs_dead_rungs_retain() {
+    let sem = sem_of(&s7_ladder());
+    let out = assert_l5_roundtrip(&sem);
+    assert!(out.pous[0].dead_rungs.contains(&5));
+    // The undeclared `Ghost` TON instance stays undeclared after replay.
+    let again = replay(&out.code);
+    let main = again.pou("Main").unwrap();
+    assert!(main.local("Ghost", again.dialect()).is_none());
+    assert!(main.local("C1", again.dialect()).is_some_and(|t| t.retain));
+    assert!(again
+        .global("Parts")
+        .is_some_and(|t| t.retain && t.address.as_deref() == Some("%MW10")));
+    assert_eq!(
+        again.all_marks(),
+        sem.all_marks(),
+        "structural marks preserved"
+    );
+}
+
+#[test]
+fn l5_roundtrip_logix_fbd_sfc_st_il_udt() {
+    let sem = sem_of(&logix_mixed());
+    assert_l5_roundtrip(&sem);
+    let again = replay(
+        &decompile(&sem, &DecompileOpts::default(), &mut FuelBudget::default())
+            .unwrap()
+            .code,
+    );
+    assert_eq!(again.data_types(), sem.data_types());
+    assert_eq!(
+        again.all_marks(),
+        sem.all_marks(),
+        "dangling FBD pins preserved"
+    );
+}
+
+#[test]
+fn l5_roundtrip_of_js_built_project_in_every_dialect() {
+    for dialect in ["iec_strict", "siemens_s7", "rockwell_logix", "twin_cat3"] {
+        let mut h = host(None);
+        let src = MOTOR.replace("iec_strict", dialect);
+        let v = ok(&mut h, &format!("{src}\nreturn p.decompile();"));
+        let original = ok(&mut h, &format!("{src}\nreturn p.id;"));
+        let id = original.as_u64().unwrap();
+        let sem = freeze(
+            h.document(id).unwrap(),
+            &FreezeOpts::default(),
+            &mut FuelBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(v["dialect"], json!(dialect));
+        assert_eq!(
+            v["meta"]["semantic_fingerprint"].as_str().map(str::len),
+            Some(64)
+        );
+        assert_l5_roundtrip(&sem);
+        // The JS-side decompile() and the Rust one agree.
+        let code_js = v["code"].as_str().unwrap();
+        let code_rs = decompile(&sem, &DecompileOpts::default(), &mut FuelBudget::default())
+            .unwrap()
+            .code;
+        assert_eq!(code_js, code_rs);
+    }
+}
+
+#[test]
+fn l5_roundtrip_of_every_repo_fixture() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut checked = 0;
+    let mut entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name.ends_with(".scenario.json") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let ir = match plc_io::load_project_ir_with_budget(
+            plc_io::LoadSource::named(&bytes, &name),
+            &plc_io::LoadOpts::default(),
+            &mut FuelBudget::default(),
+        ) {
+            Ok(ir) => ir,
+            Err(e) => panic!("{name}: load failed: {e}"),
+        };
+        let sem = sem_of(&ir);
+        assert_l5_roundtrip(&sem);
+        checked += 1;
+    }
+    assert!(checked >= 8, "only {checked} fixtures");
+}
+
+#[test]
+fn l5_decompile_eval_save_reopen_keeps_fingerprint() {
+    // §8.3 M12 exit condition: decompile -> eval -> save -> reopen.
+    for ir in [s7_ladder(), logix_mixed()] {
+        let sem = frozen(&ir);
+        let out = decompile(&sem, &DecompileOpts::default(), &mut FuelBudget::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = host(Some(dir.path()));
+        let script = out.code.replace(
+            "return { id: p.id, name: p.name, dialect: p.dialect };",
+            "p.save('rt.plc.json');\nconst q = plc.open('rt.plc.json', { dialect: p.dialect });\nreturn { id: q.id };",
+        );
+        assert_ne!(script, out.code);
+        let v = ok(&mut h, &script);
+        let id = v["id"].as_u64().unwrap();
+        let reopened = freeze(
+            h.document(id).unwrap(),
+            &FreezeOpts::default(),
+            &mut FuelBudget::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            reopened.semantic_fingerprint(),
+            sem.semantic_fingerprint(),
+            "save/reopen changed `{}`",
+            sem.name()
+        );
+    }
 }

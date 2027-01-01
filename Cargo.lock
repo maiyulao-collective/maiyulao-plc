@@ -1335,6 +1335,7 @@ dependencies = [
  "plc-lint",
  "plc-render",
  "plc-sim",
+ "plc-vm",
  "rmcp",
  "schemars",
  "serde",

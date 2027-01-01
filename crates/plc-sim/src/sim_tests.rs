@@ -103,7 +103,7 @@ fn scenario(scans: Vec<ScanStep>) -> Scenario {
 }
 
 fn run_ok(project: &Project, scenario: &Scenario) -> ScenarioReport {
-    let report = run_ld_scenario(project, scenario).unwrap();
+    let report = run_ld_scenario_budgeted(project, scenario, &mut FuelBudget::default()).unwrap();
     assert!(
         report.passed,
         "mismatches: {:?}\nvalue mismatches: {:?}\nwarnings: {:?}",
@@ -756,7 +756,8 @@ fn failed_value_expectation_fails_the_scenario() {
         step(&[("Start", true)], &[]),
         with_values(step(&[], &[]), &[("T1.ET", 999), ("Nope.CV", 1)]),
     ]);
-    let report = run_ld_scenario(&ton_project("T#1s"), &sc).unwrap();
+    let report =
+        run_ld_scenario_budgeted(&ton_project("T#1s"), &sc, &mut FuelBudget::default()).unwrap();
     assert!(!report.passed);
     assert_eq!(report.failed_scan, Some(2));
     assert!(report.mismatches.is_empty());
@@ -824,7 +825,10 @@ fn plant_feedback_after_ms_closes_the_loop() {
     assert_eq!(writes[4], &BTreeMap::from([("AtEnd".to_string(), false)]));
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     // Fully deterministic.
-    assert_eq!(run_ld_scenario(&conveyor_project(), &sc).unwrap(), report);
+    assert_eq!(
+        run_ld_scenario_budgeted(&conveyor_project(), &sc, &mut FuelBudget::default()).unwrap(),
+        report
+    );
 }
 
 #[test]

@@ -17,9 +17,13 @@ const plc = (function () {
   function parallel(...branches) {
     return { kind: "parallel", branches: flat(branches) };
   }
-  const contact = (k) => (tag) => ({ kind: "contact", operand: tag, contact_kind: k });
-  const coil = (k) => (tag) => ({ kind: "coil", operand: tag, coil_kind: k });
-  function block(name, instance, pins, inNames) {
+  function withId(node, id) {
+    if (id !== null && id !== undefined) { node.id = String(id); }
+    return node;
+  }
+  const contact = (k) => (tag, id) => withId({ kind: "contact", operand: tag, contact_kind: k }, id);
+  const coil = (k) => (tag, id) => withId({ kind: "coil", operand: tag, coil_kind: k }, id);
+  function block(name, instance, pins, inNames, id) {
     const inputs = [];
     const outputs = [];
     for (const pin of Object.keys(pins || {})) {
@@ -28,7 +32,7 @@ const plc = (function () {
     }
     const node = { kind: "block", name, inputs, outputs };
     if (instance !== null && instance !== undefined) { node.instance = instance; }
-    return node;
+    return withId(node, id);
   }
   const FB_PINS = {
     TON: [["IN", "PT"], ["Q", "ET"]], TOF: [["IN", "PT"], ["Q", "ET"]], TP: [["IN", "PT"], ["Q", "ET"]],
@@ -36,21 +40,22 @@ const plc = (function () {
     RS: [["S", "R1"], ["Q1"]], SR: [["S1", "R"], ["Q1"]],
   };
   function fbBlock(type) {
-    return (instance, pins) => {
+    return (instance, pins, id) => {
       const spec = FB_PINS[type];
       for (const pin of Object.keys(pins || {})) {
         if (!spec[0].includes(pin) && !spec[1].includes(pin)) {
           throw new TypeError(type + " has no pin `" + pin + "` (pins: " + spec[0].concat(spec[1]).join(", ") + ")");
         }
       }
-      return block(type, instance, pins, spec[0]);
+      return block(type, instance, pins, spec[0], id);
     };
   }
   const ld = {
     xic: contact("normal"), xio: contact("negated"), xicp: contact("rising_edge"), xicn: contact("falling_edge"),
     ote: coil("normal"), otn: coil("negated"), otl: coil("set"), otu: coil("reset"),
     series, parallel,
-    block: (name, instance, pins) => block(name, instance, pins, Object.keys(pins || {}).filter((p) => !/^(Q|Q1|ET|CV|OUT|ENO)$/.test(p))),
+    empty: () => ({ kind: "empty" }),
+    block: (name, instance, pins, id) => block(name, instance, pins, Object.keys(pins || {}).filter((p) => !/^(Q|Q1|ET|CV|OUT|ENO)$/.test(p)), id),
   };
   const fb = {
     ton: fbBlock("TON"), tof: fbBlock("TOF"), tp: fbBlock("TP"),
@@ -60,14 +65,23 @@ const plc = (function () {
   class Pou {
     constructor(project, name) { this.project = project; this.name = name; }
     variable(tag) { __plc.pou_var({ id: this.project.id, pou: this.name, tag }); return this; }
-    rung(...nodes) { return this.rungWithComment(null, ...nodes); }
-    rungWithComment(comment, ...nodes) {
-      __plc.pou_rung({ id: this.project.id, pou: this.name, comment, root: series(...nodes) });
+    rung(...nodes) { return this.rungWith({}, ...nodes); }
+    rungWithComment(comment, ...nodes) { return this.rungWith({ comment }, ...nodes); }
+    rungWith(opts, ...nodes) {
+      const o = opts || {};
+      __plc.pou_rung({
+        id: this.project.id, pou: this.name, comment: o.comment === undefined ? null : o.comment,
+        number: o.number === undefined ? null : o.number,
+        autoDeclare: o.autoDeclare === undefined ? true : o.autoDeclare,
+        root: series(...nodes),
+      });
       return this;
     }
     fbd(graph) { __plc.pou_fbd({ id: this.project.id, pou: this.name, graph }); return this; }
     sfc(chart) { __plc.pou_sfc({ id: this.project.id, pou: this.name, chart }); return this; }
     st(source) { __plc.pou_st({ id: this.project.id, pou: this.name, source }); return this; }
+    il(source) { __plc.pou_il({ id: this.project.id, pou: this.name, source }); return this; }
+    body(body) { __plc.pou_raw_body({ id: this.project.id, pou: this.name, body }); return this; }
   }
 
   class Project {
@@ -76,6 +90,7 @@ const plc = (function () {
       this.id = info.id; this.name = info.name; this.dialect = info.dialect;
     }
     globalTag(tag) { __plc.global_tag({ id: this.id, tag }); return this; }
+    dataType(def) { __plc.data_type({ id: this.id, def }); return this; }
     pou(spec) {
       const s = typeof spec === "string" ? { name: spec } : spec;
       const r = __plc.pou_add({ id: this.id, pou: s });

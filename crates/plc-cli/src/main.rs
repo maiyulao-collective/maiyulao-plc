@@ -3,12 +3,15 @@
 //! Every subcommand runs on the Wave 2 pipeline (`plc_io::load_project_ir` /
 //! `SemIrCache` → frozen `SemIR` → `lint_semir` / `render_semir_*` /
 //! `run_semir_scenario` / `export_ld_smtlib_from_semir`) with one explicit
-//! `FuelBudget` per request. Exit codes (`docs/ARCHITECTURE_SPEC_V1.md` §7.2):
+//! `FuelBudget` per request. `decompile` / `eval` / `sdk-dts` / `sdk-help`
+//! bridge the `plc-vm` build SDK (`eval` needs the `js-vm` feature and
+//! otherwise exits 2 with `TOOL_UNAVAILABLE`). Exit codes (`docs/ARCHITECTURE_SPEC_V1.md` §7.2):
 //! `0` ok, `1` gate / diff / assertion / IronPLC check failed, `2` arguments,
 //! parse, `LOSSY_REFUSED`, `BUDGET_EXCEEDED`, invalid scenario or unavailable tool.
 
 mod engine;
 mod mcp;
+mod vm;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -134,6 +137,33 @@ enum Commands {
         #[arg(long, value_parser = parse_dt_ms)]
         dt_ms: Option<u64>,
     },
+    /// Decompile a PLC file into replayable `plc_stdlib.js` builder code (JSON report
+    /// with `code` and an honest `loss_report`; `eval` of the code rebuilds the same
+    /// semantic fingerprint).
+    Decompile {
+        input: PathBuf,
+        /// Also write the builder code to this `.js` file.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Exit 2 with UNSUPPORTED_CONSTRUCT instead of reporting non-replayable constructs.
+        #[arg(long)]
+        strict: bool,
+        /// Leave rung comments out of the code (they are not part of the fingerprint).
+        #[arg(long)]
+        no_comments: bool,
+    },
+    /// Run a JS/TS build script in the sandboxed VM (needs the `js-vm` feature; otherwise
+    /// exits 2 with TOOL_UNAVAILABLE) and report the semantic fingerprint of every project it built.
+    Eval {
+        script: PathBuf,
+        /// The only directory `plc.open` / `p.save` may access (default: no file access).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Print the `plc` SDK TypeScript declarations (`plc_compiler.d.ts`).
+    SdkDts,
+    /// Print the compact `plc.help()` SDK catalog.
+    SdkHelp,
     /// Run official rmcp stdio MCP server for AI agents (global flags become tool defaults).
     Mcp,
 }
@@ -339,6 +369,41 @@ async fn run() -> Result<ExitCode> {
             let report = simulate_scenario(&mut engine, &input, &scenario, &cfg, &mut budget)?;
             print_json(&report)?;
             Ok(ExitCode::from(scenario_exit_code(&report)))
+        }
+        Commands::Decompile {
+            input,
+            output,
+            strict,
+            no_comments,
+        } => {
+            let opts = plc_vm::DecompileOpts {
+                emit_comments: !no_comments,
+                strict,
+            };
+            let out = vm::decompile_file(&mut engine, &input, &cfg, &opts, &mut budget)
+                .with_context(|| format!("failed to decompile {}", input.display()))?;
+            if let Some(path) = &output {
+                fs::write(path, &out.code)
+                    .with_context(|| format!("failed to write {}", path.display()))?;
+            }
+            print_json(&out)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Eval { script, workspace } => {
+            let source = fs::read_to_string(&script)
+                .with_context(|| format!("failed to read script {}", script.display()))?;
+            let report = vm::eval_source(&source, workspace, &mut budget)
+                .with_context(|| format!("failed to evaluate {}", script.display()))?;
+            print_json(&report)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::SdkDts => {
+            print!("{}", plc_vm::DTS);
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::SdkHelp => {
+            print!("{}", plc_vm::HELP);
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Mcp => {
             let server = mcp::PlcMcpServer::new(cfg);
@@ -739,6 +804,130 @@ mod tests {
             apply_dt_ms(&mut sc, Some(0)).unwrap_err().code,
             PlcErrorCode::InvalidArgs
         );
+    }
+
+    #[test]
+    fn cli_parses_m12b_vm_subcommands() {
+        let cli = Cli::try_parse_from([
+            "maiyulao-plc",
+            "decompile",
+            "in.L5X",
+            "-o",
+            "out.js",
+            "--strict",
+            "--no-comments",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Decompile {
+                strict: true,
+                no_comments: true,
+                output: Some(_),
+                ..
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["maiyulao-plc", "eval", "s.js", "--workspace", "ws"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Eval {
+                workspace: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["maiyulao-plc", "sdk-dts"])
+                .unwrap()
+                .command,
+            Commands::SdkDts
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["maiyulao-plc", "sdk-help"])
+                .unwrap()
+                .command,
+            Commands::SdkHelp
+        ));
+        assert!(Cli::try_parse_from(["maiyulao-plc", "eval"]).is_err());
+    }
+
+    #[test]
+    fn decompile_file_and_eval_source_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_project(dir.path());
+        let mut engine = Engine::default();
+        let cfg = LoadConfig::default();
+        let mut budget = cfg.budget();
+        let out = vm::decompile_file(
+            &mut engine,
+            &path,
+            &cfg,
+            &plc_vm::DecompileOpts::default(),
+            &mut budget,
+        )
+        .unwrap();
+        assert!(out.loss_report.fingerprint_exact);
+        assert!(
+            out.code.contains("plc.ld.xio(\"Stop\", \"c3\")"),
+            "{}",
+            out.code
+        );
+        let ev = vm::eval_source(&out.code, None, &mut cfg.budget());
+        if plc_vm::js_vm_available() {
+            let ev = ev.unwrap();
+            assert_eq!(
+                ev.projects[0].semantic_fingerprint.as_deref(),
+                Some(out.meta.semantic_fingerprint.as_str())
+            );
+        } else {
+            assert_eq!(
+                ev.err().map(|e| e.code),
+                Some(PlcErrorCode::ToolUnavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_decompile_and_eval_tools() {
+        use crate::mcp::{DecompileParam, EvalParam};
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_project(dir.path());
+        let server = PlcMcpServer::new(LoadConfig::default());
+        let dec = server
+            .plc_decompile(Parameters(DecompileParam {
+                path: path.display().to_string(),
+                strict: Some(true),
+                emit_comments: None,
+                load: LoadParams::default(),
+            }))
+            .unwrap()
+            .0;
+        assert_eq!(dec["loss_report"]["fingerprint_exact"], true);
+        let ev = server.plc_eval(Parameters(EvalParam {
+            source: dec["code"].as_str().unwrap().to_string(),
+            workspace_root: None,
+        }));
+        let js_vm = plc_vm::js_vm_available();
+        match ev {
+            Ok(v) => {
+                assert!(js_vm, "eval must not succeed without js-vm");
+                assert_eq!(
+                    v.0["projects"][0]["semantic_fingerprint"],
+                    dec["meta"]["semantic_fingerprint"]
+                );
+            }
+            Err(e) => {
+                assert!(!js_vm, "{e}");
+                assert!(e.starts_with("TOOL_UNAVAILABLE"), "{e}");
+            }
+        }
+        let missing = server.plc_decompile(Parameters(DecompileParam {
+            path: dir.path().join("nope.json").display().to_string(),
+            strict: None,
+            emit_comments: Some(false),
+            load: LoadParams::default(),
+        }));
+        assert!(missing.is_err());
     }
 
     #[test]

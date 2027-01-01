@@ -8,6 +8,7 @@
 //! metered on the caller's `&mut FuelBudget`. Nothing in this file knows the
 //! JS engine: it is usable natively through [`PlcVmHost::call`].
 
+use crate::decompiler::{decompile, DecompileOpts, STANDARD_FBS};
 use crate::help_catalog::HELP;
 use crate::sandbox::{read_checked, write_checked};
 use crate::{engine, DTS, STDLIB};
@@ -26,11 +27,14 @@ use std::time::Duration;
 /// The complete host tool surface. The engine exposes exactly these, as
 /// `plc.<method>` tools of the `__plc` library, and nothing else.
 pub const HOST_METHODS: &[&str] = &[
+    "data_type",
     "dts",
     "global_tag",
     "help",
     "pou_add",
     "pou_fbd",
+    "pou_il",
+    "pou_raw_body",
     "pou_rung",
     "pou_sfc",
     "pou_st",
@@ -47,11 +51,6 @@ pub const HOST_METHODS: &[&str] = &[
     "project_sim",
     "project_smt",
     "project_verify_ironplc",
-];
-
-/// IEC function blocks whose LD instances are auto-declared by `pou.rung(...)`.
-const STANDARD_FBS: &[&str] = &[
-    "TON", "TOF", "TP", "CTU", "CTD", "RS", "SR", "R_TRIG", "F_TRIG",
 ];
 
 /// Sandbox limits of one [`PlcVmHost`].
@@ -201,6 +200,8 @@ fn fill_ld_ids(
     let children = match kind.as_str() {
         "series" => "items",
         "parallel" => "branches",
+        // `LdNode::Empty` carries no id.
+        "empty" => return Ok(()),
         _ => {
             if !obj.contains_key("id") {
                 *next += 1;
@@ -354,10 +355,12 @@ impl PlcVmHost {
             "project_open" => self.project_open(args, budget),
             "project_info" => self.project_info(args),
             "global_tag" => self.global_tag(args),
+            "data_type" => self.data_type(args, budget),
             "pou_add" => self.pou_add(args),
             "pou_var" => self.pou_var(args),
             "pou_rung" => self.pou_rung(args, budget),
-            "pou_st" | "pou_fbd" | "pou_sfc" => self.pou_body(method, args),
+            "pou_st" | "pou_il" | "pou_fbd" | "pou_sfc" => self.pou_body(method, args),
+            "pou_raw_body" => self.pou_raw_body(args, budget),
             "project_save" => self.project_save(args, budget),
             "project_export" => {
                 let format = str_arg(args, "format")?.to_string();
@@ -401,17 +404,25 @@ impl PlcVmHost {
             }
             "project_render" => self.render(args, budget),
             "project_decompile" => {
-                self.project(args, "id")?;
-                Err(PlcError::new(
-                    PlcErrorCode::ToolUnavailable,
-                    "decompile() lands in milestone M12 (plc-vm decompiler); this build produces no decompiled code",
-                ))
+                let decompile_opts: DecompileOpts = from_json(opts(args), "decompile options")?;
+                let sem = self.freeze_project(args, budget)?;
+                to_json(&decompile(&sem, &decompile_opts, budget)?)
             }
             other => Err(PlcError::new(
                 PlcErrorCode::SandboxViolation,
                 format!("`plc.{other}` has no handler"),
             )),
         }
+    }
+
+    /// The `L0` document behind a script's project handle (`p.id`).
+    pub fn document(&self, id: u64) -> Option<&ProjIR> {
+        self.projects.get(&id)
+    }
+
+    /// Every `L0` document the host holds, by handle (ascending).
+    pub fn documents(&self) -> impl Iterator<Item = (u64, &ProjIR)> {
+        self.projects.iter().map(|(id, ir)| (*id, ir))
     }
 
     fn project(&self, args: &Value, key: &str) -> Result<&ProjIR, PlcError> {
@@ -569,6 +580,38 @@ impl PlcVmHost {
         result.map(|()| Value::Bool(true))
     }
 
+    /// `p.dataType(def)`: append a UDT / alias definition verbatim.
+    fn data_type(&mut self, args: &Value, budget: &mut FuelBudget) -> Result<Value, PlcError> {
+        let def: plc_ir::DataTypeDef = from_json(
+            field(args, "def").cloned().unwrap_or(Value::Null),
+            "data type definition",
+        )?;
+        budget.consume(steps(def.fields.len()), "data type fields")?;
+        let ir = self.project_mut(args)?;
+        if !def.name.trim().is_empty()
+            && ir
+                .data_types
+                .iter()
+                .any(|d| ident::eq_ignore_case(&d.name, &def.name))
+        {
+            return Err(bad(format!("data type `{}` already exists", def.name)));
+        }
+        ir.data_types.push(def);
+        Ok(Value::Bool(true))
+    }
+
+    /// `pou.body(body)`: set a `PouBody` verbatim, keeping the POU language
+    /// (for language / body pairs no typed builder produces).
+    fn pou_raw_body(&mut self, args: &Value, budget: &mut FuelBudget) -> Result<Value, PlcError> {
+        let raw = field(args, "body").cloned().unwrap_or(Value::Null);
+        budget.consume_bytes(raw.to_string().len(), "raw POU body")?;
+        let body: PouBody = from_json(raw, "POU body")?;
+        self.edit(args, |p| {
+            p.body = body;
+            Ok(())
+        })
+    }
+
     fn pou_var(&mut self, args: &Value) -> Result<Value, PlcError> {
         let tag = tag_from_spec(field(args, "tag").unwrap_or(&Value::Null), VarScope::Local)?;
         self.edit(args, |p| {
@@ -588,6 +631,20 @@ impl PlcVmHost {
 
     fn pou_rung(&mut self, args: &Value, budget: &mut FuelBudget) -> Result<Value, PlcError> {
         let comment = opt_str(args, "comment")?;
+        let explicit_number = match field(args, "number") {
+            None => None,
+            Some(n) => Some(
+                n.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| bad("rung `number` must be a non-negative integer"))?,
+            ),
+        };
+        let auto_declare = match field(args, "autoDeclare") {
+            None => true,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| bad("`autoDeclare` must be a boolean"))?,
+        };
         let mut raw = field(args, "root")
             .cloned()
             .ok_or_else(|| bad("missing rung `root`"))?;
@@ -600,7 +657,7 @@ impl PlcVmHost {
                 .find(|p| ident::eq_ignore_case(&p.name, pou))
                 .map(|p| &p.body)
             {
-                Some(PouBody::Ladder(rungs)) => rungs.len(),
+                Some(PouBody::Ladder(rungs)) => explicit_number.unwrap_or(rungs.len()),
                 Some(_) => {
                     return Err(PlcError::unsupported(format!(
                         "POU `{pou}` is not a Ladder (lang: 'ld') POU"
@@ -613,7 +670,9 @@ impl PlcVmHost {
         fill_ld_ids(&mut raw, number, &mut next, budget, 0)?;
         let root: LdNode = from_json(raw, "ladder rung")?;
         let mut instances = Vec::new();
-        collect_fb_instances(&root, &mut instances);
+        if auto_declare {
+            collect_fb_instances(&root, &mut instances);
+        }
         let globals: Vec<String> = self
             .project(args, "id")?
             .global_tags
@@ -657,6 +716,10 @@ impl PlcVmHost {
             "pou_st" => (
                 PouLanguage::St,
                 PouBody::StructuredText(str_arg(args, "source")?.to_string()),
+            ),
+            "pou_il" => (
+                PouLanguage::Il,
+                PouBody::InstructionList(str_arg(args, "source")?.to_string()),
             ),
             "pou_fbd" => (
                 PouLanguage::Fbd,
