@@ -1,0 +1,14 @@
+# maiyulao-plc 外部语料红线（黄金手册 §8.1 / D1）：
+# 大体积外部工程只允许测试期磁盘读取，绝不提交进 git、绝不编进二进制。
+# fetch_corpus.py --download 的全部产物（含 LOCK.json、解包目录）都落在 data/ 下。
+data/
+/data/
+
+# 下载缓存与半成品
+.cache/
+*.part
+*.tmp
+
+# Python 缓存
+__pycache__/
+*.py[cod]
