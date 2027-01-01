@@ -1464,3 +1464,81 @@ fn eval_cli_sandbox_workspace_and_errors() {
     let out = run([OsStr::new("eval"), script.as_os_str()]);
     assert_code(&out, 2);
 }
+
+// ---------------------------------------------------------------------------
+// L3 round trip of SimaticML blocks whose graphical / STL body is not lowered
+// ---------------------------------------------------------------------------
+
+fn simatic_block(block_lang: &str, network: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<Document><SW.Blocks.FB ID="0"><AttributeList><Name>Net</Name>
+<ProgrammingLanguage>{block_lang}</ProgrammingLanguage></AttributeList>
+<ObjectList><SW.Blocks.CompileUnit ID="10" CompositionName="CompileUnits"><AttributeList>
+<NetworkSource>{network}</NetworkSource><ProgrammingLanguage>{block_lang}</ProgrammingLanguage>
+</AttributeList></SW.Blocks.CompileUnit></ObjectList></SW.Blocks.FB></Document>"#
+    )
+}
+
+fn warning_codes(summary: &Value) -> Vec<String> {
+    summary["warnings"]
+        .as_array()
+        .expect("`warnings` must be an array")
+        .iter()
+        .map(|w| w["code"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[test]
+fn simaticml_unlowered_bodies_survive_plcopen_l3_roundtrip() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cases = [
+        (
+            "GRAPH",
+            "<Graph><Sequence /></Graph>",
+            "Sfc",
+            "SIMATICML_NETWORK_UNSUPPORTED",
+        ),
+        (
+            "FBD",
+            "<FBD><Part /></FBD>",
+            "Fbd",
+            "SIMATICML_NETWORK_UNSUPPORTED",
+        ),
+        (
+            "STL",
+            "<StatementList><StlStatement /></StatementList>",
+            "Il",
+            "SIMATICML_STL_UNSUPPORTED",
+        ),
+    ];
+    for (block_lang, network, language, warning) in cases {
+        let source = dir.path().join(format!("{block_lang}.xml"));
+        fs::write(&source, simatic_block(block_lang, network)).expect("write SimaticML");
+        let original = inspect(&source);
+        // The importer stays honest: the body is not invented, the loss is reported.
+        assert!(
+            warning_codes(&original).iter().any(|c| c == warning),
+            "{original:#}"
+        );
+        let src = pou(&original, "Net");
+        assert_eq!(src["language"], language, "{original:#}");
+        assert_eq!(src["canonical_text"], "(empty POU)", "{original:#}");
+
+        let xml_path = dir.path().join(format!("{block_lang}.tc6.xml"));
+        let out = run([
+            OsStr::new("convert"),
+            source.as_os_str(),
+            OsStr::new("--output"),
+            xml_path.as_os_str(),
+            OsStr::new("--to"),
+            OsStr::new("plcopen"),
+        ]);
+        assert_code(&out, 0);
+        let back = inspect(&xml_path);
+        let rt = pou(&back, "Net");
+        for key in ["kind", "language", "var_count", "canonical_text"] {
+            assert_eq!(rt[key], src[key], "{block_lang}: {key} differs\n{back:#}");
+        }
+    }
+}

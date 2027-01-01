@@ -20,7 +20,7 @@
 
 use crate::{rasterize_svg_to_png, render_body, Ctx, RenderLayout};
 use plc_ir::sem::{MarkKind, SemPou, StructuralMark};
-use plc_ir::{DialectProfile, FuelBudget, PlcError, PlcErrorCode, PouLanguage, SemIR};
+use plc_ir::{DialectProfile, FuelBudget, PlcError, PlcErrorCode, PouBody, PouLanguage, SemIR};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -215,7 +215,7 @@ fn render_sem_pou(
         }
     }
 
-    let out = render_body(pou.name(), pou.body(), &mut ctx)?;
+    let out = render_body(pou.name(), view_body(pou.body()), &mut ctx)?;
 
     let mut marks: Vec<ViewMark> = Vec::with_capacity(pou.marks().len());
     for (m, t) in pou.marks().iter().zip(&targets) {
@@ -271,6 +271,34 @@ fn render_sem_pou(
         png,
         marks,
     })
+}
+
+/// Shared stand-in for every content-free body (see [`view_body`]).
+static EMPTY_BODY: PouBody = PouBody::Empty;
+
+/// `L3 ViewIR` empty-body normalisation: a body that carries no content at all
+/// (no rung, no FBD node or edge, no SFC step or transition, blank ST / IL text)
+/// is drawn exactly like [`PouBody::Empty`] (the `(empty POU)` card).
+///
+/// An importer that cannot lower a graphical body keeps `PouBody::Empty` (with
+/// its ledger warning, e.g. `SIMATICML_NETWORK_UNSUPPORTED`), while a PLCopen
+/// round trip of that POU carries the language tag as an empty graph
+/// (`<SFC/>` -> `SfcChart::default()`). Both hold the same nothing, so they
+/// project to the same view. Bodies with any content render unchanged, and the
+/// legacy [`crate::render_pou`] output stays byte for byte as before.
+fn view_body(body: &PouBody) -> &PouBody {
+    let vacuous = match body {
+        PouBody::Ladder(rungs) => rungs.is_empty(),
+        PouBody::Fbd(graph) => graph.nodes.is_empty() && graph.edges.is_empty(),
+        PouBody::Sfc(chart) => chart.steps.is_empty() && chart.transitions.is_empty(),
+        PouBody::StructuredText(src) | PouBody::InstructionList(src) => src.trim().is_empty(),
+        PouBody::Empty => true,
+    };
+    if vacuous {
+        &EMPTY_BODY
+    } else {
+        body
+    }
 }
 
 /// Canonical text channel: header, the body's canonical form, then every

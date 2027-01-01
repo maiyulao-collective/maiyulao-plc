@@ -5,7 +5,10 @@
 //! * `StructuredText` bodies that already start with a full POU header
 //!   (`PROGRAM` / `FUNCTION_BLOCK` / `FUNCTION`, as produced by TwinCAT `.TcPOU`
 //!   and `.st` imports) are emitted directly instead of being wrapped in a
-//!   duplicate header.
+//!   duplicate header. Bodies that are a whole imported `.st` source unit
+//!   starting with another top-level library element (`TYPE`, `VAR_GLOBAL`,
+//!   `CONFIGURATION`) are emitted verbatim as well, and a source unit shared by
+//!   several POUs (one `.st` file declaring several POUs) is emitted only once.
 //! * `Ladder` rungs are lowered deterministically: `Series` = `AND`,
 //!   `Parallel` = `OR`, `XIC`/`XIO` = operand / `NOT operand`, `OTE` is a
 //!   per-scan assignment (`Motor := ...;`), `OTN` assigns the negation, and
@@ -100,6 +103,7 @@ pub fn export_project_st_with_warnings(project: &Project) -> StExport {
         .map(|t| t.name.to_ascii_uppercase())
         .collect();
     let mut used_pou_names: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_units: BTreeSet<&str> = BTreeSet::new();
     for pou in &project.pous {
         out.push('\n');
         export_pou(
@@ -107,6 +111,7 @@ pub fn export_project_st_with_warnings(project: &Project) -> StExport {
             &global_names,
             &global_constants,
             &mut used_pou_names,
+            &mut emitted_units,
             &mut out,
             &mut warnings,
         );
@@ -223,19 +228,35 @@ fn skip_st_trivia(mut s: &str) -> &str {
     }
 }
 
-/// If `src` already begins with a complete POU header (`PROGRAM`,
-/// `FUNCTION_BLOCK`, or `FUNCTION`), return its required closing keyword.
-fn leading_pou_closer(src: &str) -> Option<&'static str> {
+/// A `StructuredText` body that is already a self-contained ST source unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerbatimUnit {
+    /// Starts with a POU header (`PROGRAM` / `FUNCTION_BLOCK` / `FUNCTION`);
+    /// carries the closing keyword to append when the source lacks it.
+    Pou(&'static str),
+    /// Starts with another top-level library element (`TYPE`, `VAR_GLOBAL`,
+    /// `CONFIGURATION`): a whole imported `.st` file. Statements can never start
+    /// with these reserved keywords, so wrapping it in a generated POU header
+    /// would nest library elements inside a POU (IronPLC `P0002`).
+    Library,
+}
+
+/// Classify `src` when it already begins with a top-level library element.
+fn leading_verbatim_unit(src: &str) -> Option<VerbatimUnit> {
     let head = skip_st_trivia(src);
-    for (kw, closer) in [
-        ("FUNCTION_BLOCK", "END_FUNCTION_BLOCK"),
-        ("PROGRAM", "END_PROGRAM"),
-        ("FUNCTION", "END_FUNCTION"),
+    for (kw, unit) in [
+        ("FUNCTION_BLOCK", VerbatimUnit::Pou("END_FUNCTION_BLOCK")),
+        ("PROGRAM", VerbatimUnit::Pou("END_PROGRAM")),
+        ("FUNCTION", VerbatimUnit::Pou("END_FUNCTION")),
+        ("VAR_GLOBAL", VerbatimUnit::Library),
+        ("TYPE", VerbatimUnit::Library),
+        ("CONFIGURATION", VerbatimUnit::Library),
     ] {
-        if head.len() >= kw.len() && head[..kw.len()].eq_ignore_ascii_case(kw) {
+        if head.len() >= kw.len() && head.as_bytes()[..kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+        {
             let next = head[kw.len()..].chars().next();
             if next.is_some_and(|c| c.is_whitespace()) {
-                return Some(closer);
+                return Some(unit);
             }
         }
     }
@@ -469,27 +490,41 @@ fn export_pou_name(
     name
 }
 
-fn export_pou(
-    pou: &Pou,
+fn export_pou<'a>(
+    pou: &'a Pou,
     global_names: &BTreeSet<String>,
     global_constants: &BTreeSet<String>,
     used_pou_names: &mut BTreeSet<String>,
+    emitted_units: &mut BTreeSet<&'a str>,
     out: &mut String,
     warnings: &mut Vec<ConversionWarning>,
 ) {
     let path = format!("pous/{}", pou.name);
 
     // TwinCAT .TcPOU and .st imports store the complete POU declaration + body
-    // inside PouBody::StructuredText. Emit it verbatim to avoid duplicate headers.
+    // (for `.st`, the whole source file) inside PouBody::StructuredText. Emit it
+    // verbatim to avoid duplicate headers.
     if let PouBody::StructuredText(src) = &pou.body {
-        if let Some(closer) = leading_pou_closer(src) {
+        if let Some(unit) = leading_verbatim_unit(src) {
             used_pou_names.insert(sanitize_iec_ident(&pou.name).to_ascii_uppercase());
+            // A `.st` file declaring several POUs gives each of them the same
+            // whole-file body; emitting it again would redeclare every POU (P4013).
+            if !emitted_units.insert(src.as_str()) {
+                warnings.push(ConversionWarning::info(
+                    "ST_EXPORT_SHARED_SOURCE_UNIT",
+                    path,
+                    "POU shares its ST source unit with an earlier POU; the unit is emitted once",
+                ));
+                return;
+            }
             out.push_str(src);
             if !src.is_empty() && !src.ends_with('\n') {
                 out.push('\n');
             }
-            if !contains_pou_closer(src, closer) {
-                let _ = writeln!(out, "{closer}");
+            if let VerbatimUnit::Pou(closer) = unit {
+                if !contains_pou_closer(src, closer) {
+                    let _ = writeln!(out, "{closer}");
+                }
             }
             return;
         }
