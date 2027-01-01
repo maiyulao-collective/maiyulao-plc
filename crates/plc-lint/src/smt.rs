@@ -19,7 +19,13 @@
 //! as `T1.Q` are opaque Boolean signals, and declared non-`BOOL` variables are noted.
 //! Non-Ladder bodies produce a valid file containing only an explanatory comment.
 
-use plc_ir::{CoilKind, ContactKind, LdNode, Pou, PouBody};
+use crate::phys;
+use plc_ir::exec::ExecOp;
+use plc_ir::{
+    lower_pou_to_exec, CoilKind, ContactKind, FuelBudget, LdNode, PinBinding, PlcError, Pou,
+    PouBody, SemIR, Tag,
+};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Options for [`export_ld_smtlib_skeleton_with`].
@@ -74,7 +80,7 @@ pub fn export_ld_smtlib_skeleton_with(pou: &Pou, options: &SmtExportOptions) -> 
         return out;
     };
 
-    let mut ex = Exporter::new(pou);
+    let mut ex = Exporter::new(decl_types(&pou.variables));
     for rung in rungs {
         ex.scan_signals(&rung.root);
     }
@@ -84,6 +90,225 @@ pub fn export_ld_smtlib_skeleton_with(pou: &Pou, options: &SmtExportOptions) -> 
     for note in &ex.notes {
         out.push_str(&format!("; note: {note}\n"));
     }
+    emit_declarations(&ex, &mut out);
+
+    for rung in rungs {
+        let comment = rung
+            .comment
+            .as_deref()
+            .map(|c| format!(": {}", comment_safe(c)))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "; ---- rung {}{comment} ----\n; {}\n",
+            rung.number,
+            comment_safe(&rung.to_canonical_text())
+        ));
+        let mut lines = Vec::new();
+        ex.eval(&rung.root, "true".to_string(), rung.number, &mut lines);
+        for l in lines {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+
+    emit_tail(&ex, options, &mut out);
+    out
+}
+
+/// Export the Ladder POU `pou_name` of a frozen [`SemIR`] as an SMT-LIB2
+/// single-scan transition skeleton with the default [`SmtExportOptions`].
+///
+/// The rungs come exclusively from [`plc_ir::lower_pou_to_exec`] (success-only
+/// cached, metered on `budget`); the header states the [`plc_ir::DialectProfile`]
+/// and every unsupported construct. Output is byte-identical across runs.
+pub fn export_ld_smtlib_from_semir(
+    sem: &SemIR,
+    pou_name: &str,
+    budget: &mut FuelBudget,
+) -> Result<String, PlcError> {
+    export_ld_smtlib_from_semir_with(sem, pou_name, &SmtExportOptions::default(), budget)
+}
+
+/// [`export_ld_smtlib_from_semir`] with explicit [`SmtExportOptions`].
+///
+/// Errors: `INVALID_ARGS` for an unknown POU, `BUDGET_EXCEEDED` when `budget`
+/// runs out (the failed lowering is never cached on the snapshot).
+pub fn export_ld_smtlib_from_semir_with(
+    sem: &SemIR,
+    pou_name: &str,
+    options: &SmtExportOptions,
+    budget: &mut FuelBudget,
+) -> Result<String, PlcError> {
+    let pou = sem.pou(pou_name).ok_or_else(|| {
+        PlcError::invalid_args(format!("unknown POU `{pou_name}`"))
+            .with_path(format!("pous/{pou_name}"))
+    })?;
+    let exec = lower_pou_to_exec(sem, pou, budget)?;
+    let dialect = sem.dialect();
+    let meta = dialect.meta();
+    let name = comment_safe(pou.name());
+
+    // Unsupported items, deduplicated and sorted for byte-stable headers.
+    let mut unsupported: BTreeSet<String> = BTreeSet::new();
+    unsupported.insert(format!(
+        "cycle-0 prescan ({}) is not modelled; pre-state symbols are unconstrained",
+        snake(&meta.prescan)
+    ));
+    let mut body = String::new();
+    let ladder = matches!(pou.body(), PouBody::Ladder(_));
+    if !ladder {
+        unsupported.insert(format!(
+            "POU body is {}; only Ladder (LD) bodies are exported",
+            body_kind(pou.body())
+        ));
+    } else {
+        let locals = pou
+            .locals()
+            .map(|t| (t.name.as_str(), t.data_type.as_str()));
+        let globals = sem
+            .globals()
+            .map(|t| (t.name.as_str(), t.data_type.as_str()));
+        let mut types = BTreeMap::new();
+        for (n, ty) in locals.chain(globals) {
+            types
+                .entry(key_of(n))
+                .or_insert_with(|| ty.trim().to_string());
+        }
+        let mut ex = Exporter::new(types);
+        for block in &exec.blocks {
+            for op in &block.ops {
+                budget.consume(1, "smt scan op")?;
+                ex.scan_op(op);
+                if let ExecOp::Call { name, instance, .. } = op {
+                    let inst = instance
+                        .as_deref()
+                        .map(|i| format!(" instance '{}'", comment_safe(i)))
+                        .unwrap_or_default();
+                    unsupported.insert(format!(
+                        "FB/function block '{}'{inst}: power output and Bool output pins are unconstrained",
+                        comment_safe(name)
+                    ));
+                }
+            }
+        }
+        ex.finish_classification();
+        unsupported.extend(ex.notes.iter().cloned());
+        let modelled: Vec<String> = ex
+            .order
+            .iter()
+            .filter(|k| ex.inputs.contains(*k) || ex.state.contains(*k))
+            .map(|k| ex.display[k].clone())
+            .collect();
+        unsupported.extend(
+            phys::aliasing_pairs(sem, pou, &exec, &modelled, budget)?
+                .iter()
+                .map(|a| comment_safe(a)),
+        );
+        if meta.io_sync == plc_ir::dialect::IoSync::AsyncMidScan && !ex.inputs.is_empty() {
+            unsupported.insert(format!(
+                "io_sync={}: inputs are assumed stable within one scan (buffer them with CPS/COP)",
+                snake(&meta.io_sync)
+            ));
+        }
+
+        body.push_str(&format!("; rungs: {}\n", exec.blocks.len()));
+        emit_declarations(&ex, &mut body);
+        for (idx, block) in exec.blocks.iter().enumerate() {
+            let rung = block
+                .label
+                .strip_prefix("rung_")
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(idx);
+            budget.consume(1, "smt rung")?;
+            body.push_str(&format!(
+                "; ---- rung {rung} ----\n; {}\n",
+                comment_safe(&render_ops(&block.ops))
+            ));
+            let mut lines = Vec::new();
+            ex.eval_ops(&block.ops, rung, &mut lines);
+            for l in lines {
+                body.push_str(&l);
+                body.push('\n');
+            }
+        }
+        emit_tail(&ex, options, &mut body);
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "; SMT-LIB2 single-scan transition skeleton for POU '{name}'\n"
+    ));
+    out.push_str("; generated by plc-lint export_ld_smtlib_from_semir via plc_ir::lower_pou_to_exec (target: Z3 / ESBMC-PLC+ BMC)\n");
+    out.push_str(&format!(
+        "; dialect: {} (scan_order={}, io_sync={}, word_byte_order={}, slice_bit_order={}, prescan={})\n",
+        dialect.as_str(),
+        snake(&meta.scan_order),
+        snake(&meta.io_sync),
+        snake(&meta.word_byte_order),
+        snake(&meta.slice_bit_order),
+        snake(&meta.prescan)
+    ));
+    out.push_str("; semantics: rungs evaluated top-down once per scan; X = value at scan start, X@next = value at scan end\n");
+    out.push_str(&format!("; unsupported: {} item(s)\n", unsupported.len()));
+    for item in &unsupported {
+        out.push_str(&format!("; unsupported: - {item}\n"));
+    }
+    out.push_str("(set-option :produce-models true)\n");
+    out.push_str("(set-logic QF_UF)\n");
+    if ladder {
+        out.push_str(&body);
+    } else {
+        out.push_str("(check-sat)\n");
+    }
+    Ok(out)
+}
+
+/// Serde `snake_case` name of a dialect enum (stable wire spelling).
+fn snake<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// Canonical text of a lowered rung, e.g. `[ XIC(A) , XIC(B) ] OTE(Q)`.
+fn render_ops(ops: &[ExecOp]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for op in ops {
+        match op {
+            ExecOp::PowerOn => {}
+            ExecOp::Contact { operand, kind, .. } => {
+                parts.push(format!("{}({operand})", kind.mnemonic()))
+            }
+            ExecOp::BranchOpen => parts.push("[".into()),
+            ExecOp::BranchNext => parts.push(",".into()),
+            ExecOp::BranchClose => parts.push("]".into()),
+            ExecOp::Coil { operand, kind, .. } => {
+                parts.push(format!("{}({operand})", kind.mnemonic()))
+            }
+            ExecOp::Call {
+                name,
+                instance,
+                inputs,
+                outputs,
+                ..
+            } => {
+                let mut args: Vec<String> = instance.iter().cloned().collect();
+                args.extend(inputs.iter().map(|b| format!("{}:={}", b.pin, b.operand)));
+                args.extend(outputs.iter().map(|b| format!("{}=>{}", b.pin, b.operand)));
+                parts.push(format!("{name}({})", args.join(", ")));
+            }
+            ExecOp::FbdNode { label, .. } => parts.push(label.clone()),
+            ExecOp::SfcStep { name, .. } => parts.push(name.clone()),
+            ExecOp::SfcTransition { condition, .. } => parts.push(condition.clone()),
+            ExecOp::Opaque { .. } => parts.push("<opaque>".into()),
+        }
+    }
+    parts.join(" ")
+}
+
+/// Input / state / edge-memory declarations shared by both exporters.
+fn emit_declarations(ex: &Exporter, out: &mut String) {
     out.push_str("; ---- inputs (read, never written) ----\n");
     for key in ex.ordered(&ex.inputs) {
         out.push_str(&format!(
@@ -109,26 +334,10 @@ pub fn export_ld_smtlib_skeleton_with(pou: &Pou, options: &SmtExportOptions) -> 
             ));
         }
     }
+}
 
-    for rung in rungs {
-        let comment = rung
-            .comment
-            .as_deref()
-            .map(|c| format!(": {}", comment_safe(c)))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "; ---- rung {}{comment} ----\n; {}\n",
-            rung.number,
-            comment_safe(&rung.to_canonical_text())
-        ));
-        let mut lines = Vec::new();
-        ex.eval(&rung.root, "true".to_string(), rung.number, &mut lines);
-        for l in lines {
-            out.push_str(&l);
-            out.push('\n');
-        }
-    }
-
+/// Post-state, `check-sat`, double-coil queries and the safety template.
+fn emit_tail(ex: &Exporter, options: &SmtExportOptions, out: &mut String) {
     out.push_str("; ---- post-state ----\n");
     for key in ex.ordered(&ex.state) {
         let d = &ex.display[&key];
@@ -183,6 +392,15 @@ pub fn export_ld_smtlib_skeleton_with(pou: &Pou, options: &SmtExportOptions) -> 
         ));
         out.push_str("; (check-sat) ; unsat => property holds for one scan from any pre-state\n");
         out.push_str("; (pop 1)\n");
+    }
+}
+
+/// Declared type per folded name; the first declaration wins (legacy lookup order).
+fn decl_types<'t>(tags: impl IntoIterator<Item = &'t Tag>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for t in tags {
+        out.entry(key_of(&t.name))
+            .or_insert_with(|| t.data_type.trim().to_string());
     }
     out
 }
@@ -266,8 +484,9 @@ fn key_of(operand: &str) -> String {
     operand.trim().to_ascii_uppercase()
 }
 
-struct Exporter<'a> {
-    pou: &'a Pou,
+struct Exporter {
+    /// Folded declared name -> declared type (for the Bool-usage notes).
+    decl_types: BTreeMap<String, String>,
     /// Upper-cased signal key -> first-seen spelling.
     display: BTreeMap<String, String>,
     /// First-seen order of keys, for deterministic output.
@@ -286,10 +505,10 @@ struct Exporter<'a> {
     normal_writes: BTreeMap<String, Vec<(usize, String)>>,
 }
 
-impl<'a> Exporter<'a> {
-    fn new(pou: &'a Pou) -> Self {
+impl Exporter {
+    fn new(decl_types: BTreeMap<String, String>) -> Self {
         Self {
-            pou,
+            decl_types,
             display: BTreeMap::new(),
             order: Vec::new(),
             reads: BTreeSet::new(),
@@ -326,31 +545,44 @@ impl<'a> Exporter<'a> {
                 operand,
                 contact_kind,
                 ..
-            } => {
-                if let Some(k) = self.intern(operand) {
-                    if matches!(
-                        contact_kind,
-                        ContactKind::RisingEdge | ContactKind::FallingEdge
-                    ) {
-                        self.edges.insert(k.clone());
-                    }
-                    self.reads.insert(k);
-                }
-            }
-            LdNode::Coil { operand, .. } => {
-                if let Some(k) = self.intern(operand) {
-                    self.coil_writes.insert(k);
-                }
-            }
-            LdNode::Block { outputs, .. } => {
-                for pin in outputs {
-                    let key = key_of(&pin.operand);
-                    if !key.is_empty() {
-                        self.block_outputs.insert(key);
-                    }
-                }
-            }
+            } => self.scan_contact(operand, *contact_kind),
+            LdNode::Coil { operand, .. } => self.scan_coil(operand),
+            LdNode::Block { outputs, .. } => self.scan_block_outputs(outputs),
             LdNode::Empty => {}
+        }
+    }
+
+    /// Signal classification over the lowered `ExecIR` op stream.
+    fn scan_op(&mut self, op: &ExecOp) {
+        match op {
+            ExecOp::Contact { operand, kind, .. } => self.scan_contact(operand, *kind),
+            ExecOp::Coil { operand, .. } => self.scan_coil(operand),
+            ExecOp::Call { outputs, .. } => self.scan_block_outputs(outputs),
+            _ => {}
+        }
+    }
+
+    fn scan_contact(&mut self, operand: &str, kind: ContactKind) {
+        if let Some(k) = self.intern(operand) {
+            if matches!(kind, ContactKind::RisingEdge | ContactKind::FallingEdge) {
+                self.edges.insert(k.clone());
+            }
+            self.reads.insert(k);
+        }
+    }
+
+    fn scan_coil(&mut self, operand: &str) {
+        if let Some(k) = self.intern(operand) {
+            self.coil_writes.insert(k);
+        }
+    }
+
+    fn scan_block_outputs(&mut self, outputs: &[PinBinding]) {
+        for pin in outputs {
+            let key = key_of(&pin.operand);
+            if !key.is_empty() {
+                self.block_outputs.insert(key);
+            }
         }
     }
 
@@ -377,13 +609,7 @@ impl<'a> Exporter<'a> {
                     comment_safe(&d)
                 ));
             }
-            if let Some(v) = self
-                .pou
-                .variables
-                .iter()
-                .find(|v| v.name.trim().eq_ignore_ascii_case(&base))
-            {
-                let ty = v.data_type.trim();
+            if let Some(ty) = self.decl_types.get(&key_of(&base)) {
                 if base.len() == d.len() && !ty.eq_ignore_ascii_case("BOOL") {
                     self.notes.push(format!(
                         "'{}' is declared as {} but is used as a Bool contact/coil; modelled as Bool",
@@ -439,50 +665,11 @@ impl<'a> Exporter<'a> {
                 operand,
                 contact_kind,
                 ..
-            } => {
-                let key = key_of(operand);
-                if key.is_empty() {
-                    return power;
-                }
-                let v = self.current_term(&key);
-                let lit = match contact_kind {
-                    ContactKind::Normal => v,
-                    ContactKind::Negated => format!("(not {v})"),
-                    ContactKind::RisingEdge => format!(
-                        "(and {v} (not {}))",
-                        sym(&format!("{}@prev", self.display[&key]))
-                    ),
-                    ContactKind::FallingEdge => format!(
-                        "(and (not {v}) {})",
-                        sym(&format!("{}@prev", self.display[&key]))
-                    ),
-                };
-                and_terms(&power, &lit)
-            }
+            } => self.contact(operand, *contact_kind, power),
             LdNode::Coil {
                 operand, coil_kind, ..
             } => {
-                let key = key_of(operand);
-                if key.is_empty() {
-                    return power;
-                }
-                let cur = self.current_term(&key);
-                let expr = match coil_kind {
-                    CoilKind::Normal => power.clone(),
-                    CoilKind::Negated => format!("(not {power})"),
-                    CoilKind::Set => format!("(or {cur} {power})"),
-                    CoilKind::Reset => format!("(and {cur} (not {power}))"),
-                };
-                let s = self.new_version(&key, rung);
-                out.push(format!(
-                    "(declare-const {s} Bool) ; {} {}",
-                    coil_kind.mnemonic(),
-                    comment_safe(&self.display[&key])
-                ));
-                out.push(format!("(assert (= {s} {expr}))"));
-                if matches!(coil_kind, CoilKind::Normal | CoilKind::Negated) {
-                    self.normal_writes.entry(key).or_default().push((rung, s));
-                }
+                self.coil(operand, *coil_kind, &power, rung, out);
                 power
             }
             LdNode::Block {
@@ -491,32 +678,140 @@ impl<'a> Exporter<'a> {
                 instance,
                 outputs,
                 ..
-            } => {
-                let inst = instance
-                    .as_deref()
-                    .map(|i| format!(" instance '{}'", comment_safe(i)))
-                    .unwrap_or_default();
-                out.push(format!(
-                    "; unsupported FB/function block '{}'{inst}: power output and Bool output pins are unconstrained",
-                    comment_safe(name)
-                ));
-                let blk = sym(&format!("{}@blk.r{rung}", comment_safe(id)));
-                out.push(format!("(declare-const {blk} Bool)"));
-                for pin in outputs {
-                    let key = key_of(&pin.operand);
-                    if self.block_outputs.contains(&key) {
-                        let s = self.new_version(&key, rung);
-                        out.push(format!(
-                            "(declare-const {s} Bool) ; havoc: {}.{} => {}",
-                            comment_safe(name),
-                            comment_safe(&pin.pin),
-                            comment_safe(&self.display[&key])
-                        ));
+            } => self.block(id, name, instance.as_deref(), outputs, rung, out),
+        }
+    }
+
+    /// Evaluate one lowered rung (`ExecOp` stack machine: `BranchOpen` saves the
+    /// power flow, `BranchNext` ORs the finished branch and restarts from the saved
+    /// flow, `BranchClose` ORs the last branch and continues with the result).
+    fn eval_ops(&mut self, ops: &[ExecOp], rung: usize, out: &mut Vec<String>) {
+        let mut power = "true".to_string();
+        let mut stack: Vec<(String, Vec<String>)> = Vec::new();
+        for op in ops {
+            match op {
+                ExecOp::PowerOn => {
+                    power = "true".into();
+                    stack.clear();
+                }
+                ExecOp::Contact { operand, kind, .. } => {
+                    power = self.contact(operand, *kind, power);
+                }
+                ExecOp::BranchOpen => stack.push((power.clone(), Vec::new())),
+                ExecOp::BranchNext => {
+                    if let Some((saved, acc)) = stack.last_mut() {
+                        acc.push(std::mem::replace(&mut power, saved.clone()));
                     }
                 }
-                blk
+                ExecOp::BranchClose => {
+                    if let Some((_, mut acc)) = stack.pop() {
+                        acc.push(power);
+                        power = or_terms(acc);
+                    }
+                }
+                ExecOp::Coil { operand, kind, .. } => {
+                    self.coil(operand, *kind, &power, rung, out);
+                }
+                ExecOp::Call {
+                    id,
+                    name,
+                    instance,
+                    outputs,
+                    ..
+                } => {
+                    power = self.block(id, name, instance.as_deref(), outputs, rung, out);
+                }
+                ExecOp::FbdNode { .. }
+                | ExecOp::SfcStep { .. }
+                | ExecOp::SfcTransition { .. }
+                | ExecOp::Opaque { .. } => {}
             }
         }
+    }
+
+    fn contact(&mut self, operand: &str, kind: ContactKind, power: String) -> String {
+        let key = key_of(operand);
+        if key.is_empty() {
+            return power;
+        }
+        let v = self.current_term(&key);
+        let lit = match kind {
+            ContactKind::Normal => v,
+            ContactKind::Negated => format!("(not {v})"),
+            ContactKind::RisingEdge => format!(
+                "(and {v} (not {}))",
+                sym(&format!("{}@prev", self.display[&key]))
+            ),
+            ContactKind::FallingEdge => format!(
+                "(and (not {v}) {})",
+                sym(&format!("{}@prev", self.display[&key]))
+            ),
+        };
+        and_terms(&power, &lit)
+    }
+
+    fn coil(
+        &mut self,
+        operand: &str,
+        kind: CoilKind,
+        power: &str,
+        rung: usize,
+        out: &mut Vec<String>,
+    ) {
+        let key = key_of(operand);
+        if key.is_empty() {
+            return;
+        }
+        let cur = self.current_term(&key);
+        let expr = match kind {
+            CoilKind::Normal => power.to_string(),
+            CoilKind::Negated => format!("(not {power})"),
+            CoilKind::Set => format!("(or {cur} {power})"),
+            CoilKind::Reset => format!("(and {cur} (not {power}))"),
+        };
+        let s = self.new_version(&key, rung);
+        out.push(format!(
+            "(declare-const {s} Bool) ; {} {}",
+            kind.mnemonic(),
+            comment_safe(&self.display[&key])
+        ));
+        out.push(format!("(assert (= {s} {expr}))"));
+        if matches!(kind, CoilKind::Normal | CoilKind::Negated) {
+            self.normal_writes.entry(key).or_default().push((rung, s));
+        }
+    }
+
+    fn block(
+        &mut self,
+        id: &str,
+        name: &str,
+        instance: Option<&str>,
+        outputs: &[PinBinding],
+        rung: usize,
+        out: &mut Vec<String>,
+    ) -> String {
+        let inst = instance
+            .map(|i| format!(" instance '{}'", comment_safe(i)))
+            .unwrap_or_default();
+        out.push(format!(
+            "; unsupported FB/function block '{}'{inst}: power output and Bool output pins are unconstrained",
+            comment_safe(name)
+        ));
+        let blk = sym(&format!("{}@blk.r{rung}", comment_safe(id)));
+        out.push(format!("(declare-const {blk} Bool)"));
+        for pin in outputs {
+            let key = key_of(&pin.operand);
+            if self.block_outputs.contains(&key) {
+                let s = self.new_version(&key, rung);
+                out.push(format!(
+                    "(declare-const {s} Bool) ; havoc: {}.{} => {}",
+                    comment_safe(name),
+                    comment_safe(&pin.pin),
+                    comment_safe(&self.display[&key])
+                ));
+            }
+        }
+        blk
     }
 }
 
