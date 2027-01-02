@@ -3,7 +3,9 @@
 //! * **Interface**: every IR [`VarScope`] maps onto its TC6 section
 //!   (`inputVars`, `outputVars`, `inOutVars`, `externalVars`, `localVars`,
 //!   `tempVars`, `localVars constant="true"`), with `returnType`,
-//!   `initialValue/simpleValue` and `documentation`.
+//!   `initialValue/simpleValue` and `documentation`. `L0` retain flags split a
+//!   section into `retain="true"` / `nonretain="true"` var lists
+//!   ([`export_plcopen_xml_with_extras`]).
 //! * **ST / IL**: the source text inside `<xhtml:p>`.
 //! * **LD**: wired two-terminal graph (`leftPowerRail` → contacts/coils with
 //!   `connectionPointIn` / `connectionPointOut` → `rightPowerRail`; see
@@ -25,8 +27,10 @@
 use crate::plcopen_graph::{
     negated_input_id, negated_output_id, negated_variable_id, FBD_NOT_TYPE,
 };
+use crate::plcopen_retain::split_by_retain;
 use crate::xml_out::{Attrs, XmlOut};
 use crate::IoError;
+use plc_ir::proj::{ProjExtras, TagExtras};
 use plc_ir::{
     ConversionWarning, FbdGraph, FbdNodeKind, Pou, PouBody, PouKind, PouLanguage, Project,
     SfcChart, Tag, VarScope,
@@ -110,9 +114,18 @@ pub(crate) struct Source {
     pub(crate) formal: Option<String>,
 }
 
-/// Export the project and return every lossy mapping as a warning.
+/// Export the project and return every lossy mapping as a warning (no `L0` retain flags).
 pub fn export_plcopen_xml_with_warnings(
     project: &Project,
+) -> Result<(String, Vec<ConversionWarning>), IoError> {
+    export_plcopen_xml_with_extras(project, &ProjExtras::default())
+}
+
+/// Export the project plus its `L0`-only extras (`ProjIR::into_parts`): explicit
+/// retain flags are written as `retain="true"` / `nonretain="true"` var lists.
+pub fn export_plcopen_xml_with_extras(
+    project: &Project,
+    extras: &ProjExtras,
 ) -> Result<(String, Vec<ConversionWarning>), IoError> {
     let mut warnings = Vec::new();
     let mut out = Out::new();
@@ -150,8 +163,12 @@ pub fn export_plcopen_xml_with_warnings(
         ));
     }
     out.start("pous", &[])?;
-    for pou in &project.pous {
-        write_pou(&mut out, pou, &mut warnings)?;
+    for (pi, pou) in project.pous.iter().enumerate() {
+        let var_extras = extras
+            .pous
+            .get(pi)
+            .map_or(&[][..], |x| x.variables.as_slice());
+        write_pou(&mut out, pou, var_extras, &mut warnings)?;
     }
     out.end("pous")?;
     out.end("types")?;
@@ -160,29 +177,30 @@ pub fn export_plcopen_xml_with_warnings(
     out.start("configurations", &[])?;
     if !project.global_tags.is_empty() {
         out.start("configuration", &[("name", "Config")])?;
-        let (constants, vars): (Vec<&Tag>, Vec<&Tag>) = project
+        let (constants, vars): (Vec<_>, Vec<_>) = project
             .global_tags
             .iter()
-            .partition(|t| t.scope == VarScope::Constant);
+            .enumerate()
+            .partition(|(_, t)| t.scope == VarScope::Constant);
         for (tags, attrs) in [(vars, &[][..]), (constants, &[("constant", "true")][..])] {
-            if tags.is_empty() {
-                continue;
-            }
-            out.start("globalVars", attrs)?;
-            for tag in tags {
-                if !matches!(tag.scope, VarScope::Global | VarScope::Constant) {
-                    warnings.push(ConversionWarning::warn(
-                        "PLCOPEN_EXPORT_VAR_SCOPE",
-                        format!("global:{}", tag.name),
-                        format!(
-                            "project-level tag '{}' has scope {:?}; written as a global variable",
-                            tag.name, tag.scope
-                        ),
-                    ));
+            for (retain, group) in split_by_retain(&tags, &extras.global_tags) {
+                let attrs: Vec<(&str, &str)> = attrs.iter().copied().chain(retain).collect();
+                out.start("globalVars", &attrs)?;
+                for tag in group {
+                    if !matches!(tag.scope, VarScope::Global | VarScope::Constant) {
+                        warnings.push(ConversionWarning::warn(
+                            "PLCOPEN_EXPORT_VAR_SCOPE",
+                            format!("global:{}", tag.name),
+                            format!(
+                                "project-level tag '{}' has scope {:?}; written as a global variable",
+                                tag.name, tag.scope
+                            ),
+                        ));
+                    }
+                    write_var(&mut out, tag)?;
                 }
-                write_var(&mut out, tag)?;
+                out.end("globalVars")?;
             }
-            out.end("globalVars")?;
         }
         out.end("configuration")?;
     }
@@ -204,6 +222,7 @@ pub fn export_plcopen_xml_with_warnings(
 fn write_pou(
     out: &mut Out,
     pou: &Pou,
+    var_extras: &[TagExtras],
     warnings: &mut Vec<ConversionWarning>,
 ) -> Result<(), IoError> {
     let path = format!("pou:{}", pou.name);
@@ -250,19 +269,20 @@ fn write_pou(
         ("localVars", &[VarScope::Constant], &[("constant", "true")]),
     ];
     for (section, scopes, attrs) in sections {
-        let vars: Vec<&Tag> = pou
+        let vars: Vec<(usize, &Tag)> = pou
             .variables
             .iter()
-            .filter(|v| scopes.contains(&v.scope))
+            .enumerate()
+            .filter(|(_, v)| scopes.contains(&v.scope))
             .collect();
-        if vars.is_empty() {
-            continue;
+        for (retain, group) in split_by_retain(&vars, var_extras) {
+            let attrs: Vec<(&str, &str)> = attrs.iter().copied().chain(retain).collect();
+            out.start(section, &attrs)?;
+            for tag in group {
+                write_var(out, tag)?;
+            }
+            out.end(section)?;
         }
-        out.start(section, attrs)?;
-        for tag in vars {
-            write_var(out, tag)?;
-        }
-        out.end(section)?;
     }
     out.end("interface")?;
 

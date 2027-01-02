@@ -18,15 +18,15 @@
 //! the same unchanged file parse and freeze it once.
 
 use crate::engine::{
-    apply_dt_ms, export_st_report, load_project_view_traced, parse_dialect, parse_naming_profile,
-    render_to_dir, scenario_error, summarize_traced, Engine, InspectSummary, LoadConfig,
-    RenderFileReport,
+    apply_dt_ms, export_st_report, load_project_parts_traced, load_project_view_traced,
+    parse_dialect, parse_naming_profile, render_to_dir, scenario_error, summarize_traced, Engine,
+    InspectSummary, LoadConfig, RenderFileReport,
 };
 use crate::trace::{RequestTrace, TraceCode};
-use plc_io::export_plcopen_xml;
+use plc_io::export_plcopen_xml_with_extras;
 use plc_ir::{FuelBudget, SemIR};
 use plc_lint::{diff_projects, lint_semir, NamingProfile};
-use plc_sim::{export_project_st_with_warnings, probe_ironplc, run_semir_scenario, Scenario};
+use plc_sim::{export_project_st_with_extras, probe_ironplc, run_semir_scenario, Scenario};
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::RequestMetaObject;
 use rmcp::{schemars, tool, tool_router};
@@ -327,13 +327,16 @@ impl PlcMcpServer {
         self.traced("plc_convert", &meta, |t| {
             let cfg = p.load.config(&self.defaults)?;
             let mut budget = cfg.budget();
-            let proj = load_project_view_traced(Path::new(&p.input), &cfg, &mut budget, t)
-                .map_err(|e| e.to_string())?;
+            let (proj, extras) =
+                load_project_parts_traced(Path::new(&p.input), &cfg, &mut budget, t)
+                    .map_err(|e| e.to_string())?;
             let fmt = p.to.to_ascii_lowercase();
             let detail = serde_json::json!({ "format": fmt });
             let text = t.stage_detail("export", detail, &mut budget, |_| match fmt.as_str() {
                 "json" => proj.to_canonical_json().map_err(|e| e.to_string()),
-                "plcopen" | "xml" => export_plcopen_xml(&proj).map_err(|e| e.to_string()),
+                "plcopen" | "xml" => export_plcopen_xml_with_extras(&proj, &extras)
+                    .map(|(xml, _)| xml)
+                    .map_err(|e| e.to_string()),
                 other => Err(format!("INVALID_ARGS: unsupported export format: {other}")),
             })?;
             fs::write(&p.output, text).map_err(|e| e.to_string())?;
@@ -372,11 +375,12 @@ impl PlcMcpServer {
         self.traced("plc_export_st", &meta, |t| {
             let cfg = p.load.config(&self.defaults)?;
             let mut budget = cfg.budget();
-            let proj = load_project_view_traced(Path::new(&p.input), &cfg, &mut budget, t)
-                .map_err(|e| e.to_string())?;
+            let (proj, extras) =
+                load_project_parts_traced(Path::new(&p.input), &cfg, &mut budget, t)
+                    .map_err(|e| e.to_string())?;
             let null = serde_json::Value::Null;
             let export = t.stage_ok("export", null, &budget, || {
-                export_project_st_with_warnings(&proj)
+                export_project_st_with_extras(&proj, &extras)
             });
             t.nodes_of("export", &export.warnings, "dropped");
             let verify = p

@@ -20,17 +20,18 @@ mod vm;
 use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use engine::{
-    apply_dt_ms, export_exit_code, export_st_report, load_project_view_traced, parse_dialect,
-    parse_dt_ms, parse_naming_profile, render_to_dir, scenario_error, smt_report, smt_target_pou,
-    summarize_traced, verify_exit_code, verify_report, Engine, LoadConfig,
+    apply_dt_ms, export_exit_code, export_st_report, load_project_parts_traced,
+    load_project_view_traced, parse_dialect, parse_dt_ms, parse_naming_profile, render_to_dir,
+    scenario_error, smt_report, smt_target_pou, summarize_traced, verify_exit_code, verify_report,
+    Engine, LoadConfig,
 };
 use logging::{Format, Level, LogConfig};
-use plc_io::export_plcopen_xml;
+use plc_io::export_plcopen_xml_with_extras;
 use plc_ir::PlcErrorCode;
 use plc_ir::{DialectProfile, FuelBudget, Severity};
 use plc_lint::{diff_projects, export_ld_smtlib_from_semir, lint_semir, NamingProfile};
 use plc_sim::{
-    export_project_st_with_warnings, probe_ironplc, run_semir_scenario, verify_st_with_ironplc,
+    export_project_st_with_extras, probe_ironplc, run_semir_scenario, verify_st_with_ironplc,
     Scenario, ScenarioReport,
 };
 use rmcp::ServiceExt;
@@ -397,13 +398,13 @@ fn run(cli: Cli, t: &mut RequestTrace) -> Result<RunOutcome> {
             ok
         }
         Commands::Convert { input, output, to } => {
-            let proj = load_project_view_traced(&input, &cfg, &mut budget, t)
+            let (proj, extras) = load_project_parts_traced(&input, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", input.display()))?;
             let detail = json!({ "format": format!("{to:?}") });
             let out = t.stage_detail("export", detail, &mut budget, |_| -> Result<String> {
                 Ok(match to {
                     ExportFormat::Json => proj.to_canonical_json()?,
-                    ExportFormat::Plcopen => export_plcopen_xml(&proj)?,
+                    ExportFormat::Plcopen => export_plcopen_xml_with_extras(&proj, &extras)?.0,
                 })
             })?;
             fs::write(&output, out)
@@ -471,10 +472,10 @@ fn run(cli: Cli, t: &mut RequestTrace) -> Result<RunOutcome> {
             output,
             verify_ironplc,
         } => {
-            let proj = load_project_view_traced(&input, &cfg, &mut budget, t)
+            let (proj, extras) = load_project_parts_traced(&input, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", input.display()))?;
             let export = t.stage_ok("export", Value::Null, &budget, || {
-                export_project_st_with_warnings(&proj)
+                export_project_st_with_extras(&proj, &extras)
             });
             t.nodes_of("export", &export.warnings, "dropped");
             let verify = verify_ironplc.then(|| traced_ironplc(t, &budget, &export.source));
@@ -519,10 +520,10 @@ fn run(cli: Cli, t: &mut RequestTrace) -> Result<RunOutcome> {
             ok
         }
         Commands::VerifyIronplc { input } => {
-            let proj = load_project_view_traced(&input, &cfg, &mut budget, t)
+            let (proj, extras) = load_project_parts_traced(&input, &cfg, &mut budget, t)
                 .with_context(|| format!("failed to load {}", input.display()))?;
             let export = t.stage_ok("export", Value::Null, &budget, || {
-                export_project_st_with_warnings(&proj)
+                export_project_st_with_extras(&proj, &extras)
             });
             t.nodes_of("export", &export.warnings, "dropped");
             let verify = traced_ironplc(t, &budget, &export.source);

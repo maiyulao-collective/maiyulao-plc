@@ -3,6 +3,7 @@ use crate::engine::{check_dt_ms, MAX_DT_MS};
 use crate::mcp::{LintParam, LoadParams, PathParam, PlcMcpServer, SimRunParam};
 use plc_ir::{CoilKind, ContactKind, LdNode, Pou, PouBody, PouKind, PouLanguage, Rung};
 use plc_ir::{PlcErrorCode, Project, SourceFormat};
+use plc_sim::export_project_st_with_warnings;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::RequestMetaObject;
 use std::sync::Arc;
