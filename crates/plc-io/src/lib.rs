@@ -39,6 +39,7 @@ pub mod load;
 mod plcopen_export;
 mod plcopen_graph;
 mod plcopen_ld_export;
+mod plcopen_types;
 pub mod simaticml;
 mod twincat_decl;
 pub mod vendor_export;
@@ -315,6 +316,9 @@ pub fn import_plcopen_xml(xml: &str, fallback_name: &str) -> Result<Project, IoE
         ));
     }
 
+    // User data types (`<types><dataTypes>`), mapped or reported (Issue #40).
+    project.data_types = plcopen_types::import_data_types(&doc, &mut project.warnings);
+
     // Global variables
     for gv in doc
         .descendants()
@@ -465,6 +469,9 @@ fn extract_plcopen_type(node: Node<'_, '_>) -> Option<String> {
         // TC6 spells the string types in lower case.
         "string" => Some("STRING".to_string()),
         "wstring" => Some("WSTRING".to_string()),
+        kind @ ("array" | "subrangeSigned" | "subrangeUnsigned") => {
+            plcopen_types::type_text(inner).or_else(|| Some(kind.to_string()))
+        }
         other => Some(other.to_string()),
     }
 }
