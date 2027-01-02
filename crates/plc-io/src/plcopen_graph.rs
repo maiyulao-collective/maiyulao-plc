@@ -18,6 +18,7 @@
 //!   transition `condition` become its condition text.
 
 use crate::collect_xml_text;
+use crate::plcopen_fbd_pins::FbdRedirects;
 use plc_ir::{
     base_tag_name, CoilKind, ContactKind, ConversionWarning, FbdEdge, FbdGraph, FbdNode,
     FbdNodeKind, LdNode, PinBinding, Rung, SfcChart, SfcStep, SfcTransition,
@@ -733,18 +734,6 @@ fn not_edge(
     }
 }
 
-/// Where readers of one element output are redirected (negated outputs).
-#[derive(Default)]
-struct FbdRedirects {
-    /// `(block id, output pin)` → inverter id.
-    pins: BTreeMap<(String, String), String>,
-    /// Block id → inverter id when the block has exactly one (negated) output,
-    /// for connections that omit `formalParameter`.
-    single_output: BTreeMap<String, String>,
-    /// `inVariable` id → inverter id.
-    variables: BTreeMap<String, String>,
-}
-
 /// Map a TC6 `<FBD>` body onto [`FbdGraph`].
 ///
 /// `negated="true"` on block pins, `inVariable` and `outVariable` has no
@@ -842,6 +831,9 @@ pub(crate) fn import_fbd(
                             }
                         }
                         let outputs = block_outputs(el);
+                        if let [(out, false)] = outputs.as_slice() {
+                            redirects.single_pin.insert(id.clone(), out.clone());
+                        }
                         for (out, negated) in &outputs {
                             if !*negated {
                                 continue;
@@ -952,7 +944,7 @@ pub(crate) fn import_fbd(
     for (to_node, to_pin, link) in pending {
         match resolve_fbd_source(&link, &known, &continuation_of, &connector_links) {
             Some((from_node, from_pin)) => {
-                let (from_node, from_pin) = redirect_source(&redirects, from_node, from_pin);
+                let (from_node, from_pin) = redirects.redirect(from_node, from_pin);
                 graph.edges.push(FbdEdge {
                     from_node,
                     from_pin,
@@ -988,25 +980,6 @@ pub(crate) fn import_fbd(
         ));
     }
     graph
-}
-
-/// Point readers of a negated output at the inverter that replaces it.
-fn redirect_source(
-    redirects: &FbdRedirects,
-    from_node: String,
-    from_pin: Option<String>,
-) -> (String, Option<String>) {
-    let target = match &from_pin {
-        Some(pin) => redirects.pins.get(&(from_node.clone(), pin.clone())),
-        None => redirects
-            .single_output
-            .get(&from_node)
-            .or_else(|| redirects.variables.get(&from_node)),
-    };
-    match target {
-        Some(not_id) => (not_id.clone(), Some("OUT".to_string())),
-        None => (from_node, from_pin),
-    }
 }
 
 fn resolve_fbd_source(

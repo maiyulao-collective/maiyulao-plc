@@ -37,6 +37,7 @@
 pub mod cache;
 pub mod load;
 mod plcopen_export;
+mod plcopen_fbd_pins;
 mod plcopen_graph;
 mod plcopen_ld_export;
 pub mod simaticml;
