@@ -497,6 +497,195 @@ fn stale_inverter_ids_are_written_as_plain_not_blocks() {
     assert!(!xml.contains("negated"), "{xml}");
 }
 
+/// Issue #57: a reading connection that omits `formalParameter`.
+const FBD_IMPLICIT_OUTPUT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201">
+  <fileHeader companyName="x" productName="x" productVersion="1" creationDateTime="2027-01-01T00:00:00"/>
+  <contentHeader name="FbdOutPin"/>
+  <types><dataTypes/><pous>
+    <pou name="Calc" pouType="program">
+      <interface><localVars>
+        <variable name="A"><type><INT/></type></variable>
+        <variable name="B"><type><INT/></type></variable>
+        <variable name="Diff"><type><INT/></type></variable>
+        <variable name="Done"><type><BOOL/></type></variable>
+      </localVars></interface>
+      <body><FBD>
+        <inVariable localId="1"><position x="0" y="0"/><connectionPointOut/><expression>A</expression></inVariable>
+        <inVariable localId="2"><position x="0" y="40"/><connectionPointOut/><expression>B</expression></inVariable>
+        <block localId="3" typeName="SUB"><position x="100" y="0"/>
+          <inputVariables>
+            <variable formalParameter="IN1"><connectionPointIn><connection refLocalId="1"/></connectionPointIn></variable>
+            <variable formalParameter="IN2"><connectionPointIn><connection refLocalId="2"/></connectionPointIn></variable>
+          </inputVariables><inOutVariables/>
+          <outputVariables><variable formalParameter="OUT"><connectionPointOut/></variable></outputVariables>
+        </block>
+        <outVariable localId="4"><position x="200" y="0"/>
+          <connectionPointIn><connection refLocalId="3"/></connectionPointIn>
+          <expression>Diff</expression></outVariable>
+        <block localId="5" typeName="GE_FLAG"><position x="100" y="80"/>
+          <inputVariables>
+            <variable formalParameter="IN"><connectionPointIn><connection refLocalId="3"/></connectionPointIn></variable>
+          </inputVariables><inOutVariables/>
+          <outputVariables><variable formalParameter="Q"><connectionPointOut/></variable></outputVariables>
+        </block>
+        <outVariable localId="6"><position x="200" y="80"/>
+          <connectionPointIn><connection refLocalId="5"/></connectionPointIn>
+          <expression>Done</expression></outVariable>
+      </FBD></body>
+    </pou>
+  </pous></types>
+  <instances><configurations/></instances>
+</project>
+"#;
+
+#[test]
+fn implicit_block_output_pin_survives_a_plcopen_round_trip() {
+    let (ir1, ir2, xml) = round_trip(FBD_IMPLICIT_OUTPUT);
+    assert_equivalent(&ir1, &ir2);
+    let PouBody::Fbd(graph) = &ir1.pous[0].body else {
+        panic!("FBD expected");
+    };
+    // The block's only declared output names the implicit pin on import.
+    for (from, pin, to) in [("3", "OUT", "4"), ("3", "OUT", "5"), ("5", "Q", "6")] {
+        assert!(
+            graph.edges.iter().any(|e| e.from_node == from
+                && e.from_pin.as_deref() == Some(pin)
+                && e.to_node == to),
+            "{from}.{pin} -> {to} missing: {:?}",
+            graph.edges
+        );
+    }
+    assert_eq!(
+        xml.matches(r#"<variable formalParameter="OUT">"#).count(),
+        1,
+        "{xml}"
+    );
+    assert_eq!(
+        xml.matches(r#"<variable formalParameter="Q">"#).count(),
+        1,
+        "{xml}"
+    );
+    assert!(!xml.contains("<outputVariables/>"), "{xml}");
+    assert_eq!(
+        xml.matches(r#"formalParameter="OUT"/>"#).count(),
+        2,
+        "{xml}"
+    );
+    assert_eq!(xml.matches(r#"formalParameter="Q"/>"#).count(), 1, "{xml}");
+    // Nothing had to be guessed.
+    let (_, warnings) = export_plcopen_xml_with_warnings(&ir1).expect("export");
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.code == "PLCOPEN_EXPORT_FBD_PIN_UNNAMED"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn unnamed_block_output_edges_are_written_with_a_reported_pin() {
+    let graph = FbdGraph {
+        nodes: vec![
+            node("a", FbdNodeKind::VariableRead, "A", None),
+            node("b", FbdNodeKind::VariableRead, "B", None),
+            // Only unnamed readers: falls back to OUT.
+            node("sub", FbdNodeKind::Block, "SUB", Some("SUB")),
+            // One named reader (Q): the unnamed reader reuses it.
+            node("tmr", FbdNodeKind::Block, "T1", Some("TON")),
+            // Two named outputs: ambiguous, falls back to OUT.
+            node("div", FbdNodeKind::Block, "D1", Some("DIVMOD")),
+            node("q1", FbdNodeKind::VariableWrite, "Diff", None),
+            node("q2", FbdNodeKind::VariableWrite, "Done", None),
+            node("q3", FbdNodeKind::VariableWrite, "Done2", None),
+            node("q4", FbdNodeKind::VariableWrite, "Quot", None),
+            node("q5", FbdNodeKind::VariableWrite, "Rem", None),
+            node("q6", FbdNodeKind::VariableWrite, "Any", None),
+        ],
+        edges: vec![
+            edge("a", None, "sub", Some("IN1")),
+            edge("b", None, "sub", Some("IN2")),
+            edge("sub", None, "q1", None),
+            edge("sub", Some(" "), "tmr", Some("IN")),
+            edge("sub", None, "div", Some("IN1")),
+            edge("tmr", Some("Q"), "q2", None),
+            edge("tmr", None, "q3", None),
+            edge("div", Some("QUOT"), "q4", None),
+            edge("div", Some("REM"), "q5", None),
+            edge("div", None, "q6", None),
+        ],
+    };
+    let ir = project_with("Unnamed", PouLanguage::Fbd, PouBody::Fbd(graph));
+    let (xml, warnings) = export_plcopen_xml_with_warnings(&ir).expect("export");
+    assert!(!xml.contains("<outputVariables/>"), "{xml}");
+    assert!(!xml.contains(r#"formalParameter="""#), "{xml}");
+    let unnamed: Vec<&str> = warnings
+        .iter()
+        .filter(|w| w.code == "PLCOPEN_EXPORT_FBD_PIN_UNNAMED")
+        .map(|w| w.message.as_str())
+        .collect();
+    assert_eq!(unnamed.len(), 3, "{warnings:?}");
+    assert!(warnings
+        .iter()
+        .filter(|w| w.code == "PLCOPEN_EXPORT_FBD_PIN_UNNAMED")
+        .all(|w| w.severity == plc_ir::Severity::Warning));
+    assert!(unnamed
+        .iter()
+        .any(|m| m.starts_with("3 edge(s) out of block id=sub") && m.contains("'OUT'")));
+    assert!(unnamed
+        .iter()
+        .any(|m| m.starts_with("1 edge(s) out of block id=tmr") && m.contains("'Q'")));
+    assert!(unnamed
+        .iter()
+        .any(|m| m.starts_with("1 edge(s) out of block id=div") && m.contains("'OUT'")));
+
+    let back = import_plcopen_xml(&xml, "x").expect("re-import");
+    let PouBody::Fbd(graph) = &back.pous[0].body else {
+        panic!("FBD expected");
+    };
+    assert_eq!(graph.edges.len(), 10);
+    // Node ids are positions + 1 in IR order.
+    for (from, pin, to) in [
+        ("3", "OUT", "6"),
+        ("3", "OUT", "4"),
+        ("3", "OUT", "5"),
+        ("4", "Q", "7"),
+        ("4", "Q", "8"),
+        ("5", "QUOT", "9"),
+        ("5", "REM", "10"),
+        ("5", "OUT", "11"),
+    ] {
+        assert!(
+            graph.edges.iter().any(|e| e.from_node == from
+                && e.from_pin.as_deref() == Some(pin)
+                && e.to_node == to),
+            "{from}.{pin} -> {to} missing: {:?}",
+            graph.edges
+        );
+    }
+    assert!(graph.edges.iter().all(|e| {
+        let from_block = matches!(e.from_node.as_str(), "3" | "4" | "5");
+        !from_block || e.from_pin.is_some()
+    }));
+    // Declared once per block, in first-appearance order.
+    assert_eq!(
+        xml.matches(r#"<variable formalParameter="OUT">"#).count(),
+        2,
+        "{xml}"
+    );
+    assert_eq!(
+        xml.matches(r#"<variable formalParameter="Q">"#).count(),
+        1,
+        "{xml}"
+    );
+    // A second cycle needs no more guessing and is byte-identical.
+    let (xml2, warnings2) = export_plcopen_xml_with_warnings(&back).expect("export again");
+    assert_eq!(xml2, xml);
+    assert!(!warnings2
+        .iter()
+        .any(|w| w.code == "PLCOPEN_EXPORT_FBD_PIN_UNNAMED"));
+}
+
 fn step(id: &str, name: &str, initial: bool, actions: &[&str]) -> SfcStep {
     SfcStep {
         id: id.into(),

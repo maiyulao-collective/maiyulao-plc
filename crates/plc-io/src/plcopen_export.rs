@@ -22,6 +22,7 @@
 //! is deterministic and independent of the ids an IR producer chose. Anything
 //! that cannot be written losslessly is reported as a [`ConversionWarning`].
 
+use crate::plcopen_fbd_pins::{named_pin, resolve_unnamed_outputs, FBD_DEFAULT_OUTPUT};
 use crate::plcopen_graph::{
     negated_input_id, negated_output_id, negated_variable_id, FBD_NOT_TYPE,
 };
@@ -534,6 +535,16 @@ fn write_fbd(
         }
     }
 
+    let unnamed_out = resolve_unnamed_outputs(
+        edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.from_pin.as_deref(), e.to.as_str())),
+        &kind_of,
+        &negated_out,
+        path,
+        warnings,
+    );
+
     // Validate edges and attach them to their consumer.
     let mut incoming: BTreeMap<String, Vec<(Option<String>, Source)>> = BTreeMap::new();
     let mut outputs_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -576,10 +587,12 @@ fn write_fbd(
             continue;
         }
         let formal = if src_kind == FbdNodeKind::Block {
-            if let Some(pin) = &e.from_pin {
-                push_unique(outputs_of.entry(e.from.clone()).or_default(), pin);
-            }
-            e.from_pin.clone()
+            let pin = named_pin(e.from_pin.as_deref())
+                .or_else(|| unnamed_out.get(&e.from).map(String::as_str))
+                .unwrap_or(FBD_DEFAULT_OUTPUT)
+                .to_string();
+            push_unique(outputs_of.entry(e.from.clone()).or_default(), &pin);
+            Some(pin)
         } else {
             None
         };
