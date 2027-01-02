@@ -245,4 +245,3 @@ fn trivia_only_or_empty_input_is_not_a_parse_failure() {
         assert_eq!(only_pou(&p), (PouKind::Program, "fallback"));
     }
 }
-
