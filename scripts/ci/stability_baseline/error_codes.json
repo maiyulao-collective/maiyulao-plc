@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "source": "crates/plc-ir/src/errors.rs",
   "error_codes": [
     {
       "variant": "InvalidArgs",
@@ -56,17 +57,5 @@
       "wire": "TOOL_UNAVAILABLE",
       "cli_exit_code": 2
     }
-  ],
-  "mcp_tools": [
-    "plc_inspect",
-    "plc_lint",
-    "plc_diff",
-    "plc_render",
-    "plc_convert",
-    "plc_sim_probe",
-    "plc_export_st",
-    "plc_sim_run",
-    "plc_decompile",
-    "plc_eval"
   ]
 }

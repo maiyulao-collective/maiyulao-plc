@@ -27,8 +27,16 @@ a frozen value above the measured one is "stale" — reported as a NOTE, and a f
 file that was deleted is stale as well. Frozen values are never allowed to go *up*: raise
 a file above its cap only by splitting it.
 
-Baseline: scripts/ci/bloat_baseline.json. Pure standard library; the Rust lexer is reused
-from verify_architecture_gates.py (single authority, no second copy).
+Baseline (sharded so parallel per-crate PRs do not collide on one hot file):
+  scripts/ci/bloat_baseline.json          workspace-wide values only: limits, jscpd caps,
+                                          cargo-machete version, measurement notes.
+  scripts/ci/bloat_baseline/<crate>.json  one shard per crate: its G9/G12 frozen files and
+                                          its `machete_known_unused` list. Every path in a
+                                          shard must live under `crates/<crate>/`.
+`load_baseline()` aggregates the shards back into the single flat dict the gates consume
+and rejects any shard that is malformed, names another crate, or reaches into another
+crate's files, and a global file that still carries per-crate keys. Pure standard library;
+the Rust lexer is reused from verify_architecture_gates.py (single authority, no second copy).
 
 Usage:
   python3 scripts/ci/verify_bloat_gates.py                     # G9 + G11 + G12
@@ -57,6 +65,7 @@ from verify_architecture_gates import is_test_file, strip_rust  # noqa: E402
 
 ROOT = HERE.parents[1]
 BASELINE_PATH = HERE / "bloat_baseline.json"
+SHARDS_DIR = HERE / "bloat_baseline"  # == BASELINE_PATH.with_suffix("")
 CONTRACTS_PATH = ROOT / "docs" / "CRATE_CONTRACTS.md"
 
 # Required fields of one contract card: (label shown in errors, accepted spellings).
@@ -69,6 +78,15 @@ CARD_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\s*(?:,[^\]]*)?\))\s*\)\s*\]")
+
+
+class BaselineError(ValueError):
+    """The (sharded) bloat baseline is malformed or breaks the per-crate shard layout."""
+
+
+# Per-crate ratchet maps: they live only in scripts/ci/bloat_baseline/<crate>.json.
+SHARD_MAPS = ("g9_frozen_prod_lines", "g12_frozen_inline_test_lines")
+SHARD_FIELDS = frozenset({"schema_version", "crate", "_doc", "machete_known_unused", *SHARD_MAPS})
 
 
 @dataclass(frozen=True)
@@ -202,6 +220,18 @@ def crate_names(root: Path) -> list[str]:
 # Gates
 # ---------------------------------------------------------------------------
 
+def crate_of(path: str) -> str | None:
+    """`crates/<crate>/...` -> `<crate>`; None for anything outside crates/."""
+    parts = path.split("/")
+    return parts[1] if len(parts) >= 3 and parts[0] == "crates" and parts[1] else None
+
+
+def shard_rel(path: str) -> str:
+    """Repo-relative shard file that owns the baseline entry of `path`."""
+    crate = crate_of(path)
+    return f"scripts/ci/bloat_baseline/{crate}.json" if crate else "scripts/ci/bloat_baseline/<crate>.json"
+
+
 def ratchet(gate: str, measured: dict[str, int], frozen: dict[str, int], cap: int, unit: str) -> list[Finding]:
     out: list[Finding] = []
     for path in sorted(measured):
@@ -211,12 +241,13 @@ def ratchet(gate: str, measured: dict[str, int], frozen: dict[str, int], cap: in
             if have > base:
                 out.append(Finding(gate, path, "fail", f"{have} {unit} > frozen {base} (frozen files are shrink-only; split it)"))
             elif have < base:
-                out.append(Finding(gate, path, "stale", f"{have} {unit} < frozen {base}: lower bloat_baseline.json to {have}"
+                out.append(Finding(gate, path, "stale", f"{have} {unit} < frozen {base}: lower {shard_rel(path)} to {have}"
                                    + (" (or drop the entry: it is back under the cap)" if have <= cap else "")))
         elif have > cap:
             out.append(Finding(gate, path, "fail", f"{have} {unit} > cap {cap} for unfrozen files"))
     for path in sorted(set(frozen) - set(measured)):
-        out.append(Finding(gate, path, "stale", "frozen file no longer exists (or became a test file): drop the entry"))
+        out.append(Finding(gate, path, "stale", "frozen file no longer exists (or became a test file): "
+                                                f"drop the entry from {shard_rel(path)}"))
     return out
 
 
@@ -334,7 +365,8 @@ def gate_machete(report: dict, baseline: dict) -> tuple[list[Finding], dict]:
     for crate in sorted(known):
         for dep in sorted(known[crate] - found.get(crate, set())):
             out.append(Finding("G11", f"crates/{crate}/Cargo.toml", "stale",
-                               f"`{dep}` is no longer reported unused: drop it from machete.known_unused"))
+                               f"`{dep}` is no longer reported unused: drop it from "
+                               f"scripts/ci/bloat_baseline/{crate}.json machete_known_unused"))
     summary = {"unused": {k: sorted(v) for k, v in sorted(found.items())},
                "known_unused": {k: sorted(v) for k, v in sorted(known.items())}}
     return out, summary
@@ -369,11 +401,78 @@ def measured_baseline(stats: dict[str, FileStats], limits: dict) -> dict:
     }
 
 
-def load_baseline(path: Path = BASELINE_PATH) -> dict:
-    data = json.loads(path.read_text(encoding="utf-8"))
+def _read_json_object(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BaselineError(f"{path}: cannot load ({exc})") from exc
+    if not isinstance(data, dict):
+        raise BaselineError(f"{path}: top level must be a JSON object")
     if data.get("schema_version") != 1:
-        raise SystemExit(f"{path}: unsupported schema_version {data.get('schema_version')!r}")
+        raise BaselineError(f"{path}: unsupported schema_version {data.get('schema_version')!r}")
     return data
+
+
+def load_shard(path: Path) -> dict:
+    """Validate one `bloat_baseline/<crate>.json` shard and return it."""
+    data = _read_json_object(path)
+    crate = path.stem
+    if data.get("crate") != crate:
+        raise BaselineError(f"{path}: `crate` must be {crate!r} (the file name), got {data.get('crate')!r}")
+    unknown = sorted(set(data) - SHARD_FIELDS)
+    if unknown:
+        raise BaselineError(f"{path}: unknown key(s) {unknown}; a shard carries only {sorted(SHARD_FIELDS)}")
+    prefix = f"crates/{crate}/"
+    for key in SHARD_MAPS:
+        entries = data.get(key, {})
+        if not isinstance(entries, dict):
+            raise BaselineError(f"{path}: `{key}` must be an object of path -> line count")
+        for rel, value in entries.items():
+            if not rel.startswith(prefix):
+                raise BaselineError(f"{path}: `{key}` entry {rel!r} is outside {prefix} "
+                                    f"(move it to its own crate's shard)")
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise BaselineError(f"{path}: `{key}` entry {rel!r} must be a non-negative integer, got {value!r}")
+    unused = data.get("machete_known_unused", [])
+    if not isinstance(unused, list) or not all(isinstance(d, str) and d for d in unused):
+        raise BaselineError(f"{path}: `machete_known_unused` must be a list of dependency names")
+    if len(set(unused)) != len(unused):
+        raise BaselineError(f"{path}: duplicate entries in `machete_known_unused`")
+    return data
+
+
+def load_baseline(path: Path = BASELINE_PATH, shards_dir: Path | None = None) -> dict:
+    """Aggregate the global baseline and every per-crate shard into one flat dict.
+
+    The result has the historical single-file shape (`g9_frozen_prod_lines`,
+    `g12_frozen_inline_test_lines`, `machete.known_unused`), so the gates stay unchanged;
+    `crate_shards` lists the crates that contributed a shard."""
+    data = _read_json_object(path)
+    shards_dir = path.with_suffix("") if shards_dir is None else shards_dir
+    legacy = [k for k in SHARD_MAPS if k in data]
+    if isinstance(data.get("machete"), dict) and "known_unused" in data["machete"]:
+        legacy.append("machete.known_unused")
+    if legacy:
+        raise BaselineError(f"{path}: per-crate key(s) {legacy} belong in {shards_dir.name}/<crate>.json, "
+                            "not in the global baseline")
+    if not shards_dir.is_dir():
+        raise BaselineError(f"{shards_dir}: per-crate shard directory is missing")
+    merged = dict(data)
+    maps: dict[str, dict[str, int]] = {k: {} for k in SHARD_MAPS}
+    known: dict[str, list[str]] = {}
+    crates: list[str] = []
+    for shard_path in sorted(shards_dir.glob("*.json")):
+        shard = load_shard(shard_path)
+        crates.append(shard_path.stem)
+        for key in SHARD_MAPS:
+            maps[key].update(shard.get(key, {}))  # disjoint: every key is prefixed by its crate
+        if shard.get("machete_known_unused"):
+            known[shard_path.stem] = list(shard["machete_known_unused"])
+    for key in SHARD_MAPS:
+        merged[key] = dict(sorted(maps[key].items()))
+    merged["machete"] = {**(data.get("machete") or {}), "known_unused": known}
+    merged["crate_shards"] = crates
+    return merged
 
 
 def run_tree(root: Path, baseline: dict, strict: bool, quiet: bool = False,
@@ -547,6 +646,38 @@ def self_test() -> int:
         except ValueError:
             pass
 
+    # --- sharded baseline aggregation -------------------------------------------------
+    with tempfile.TemporaryDirectory() as tmp:
+        g = Path(tmp) / "bloat_baseline.json"
+        d = Path(tmp) / "bloat_baseline"
+        d.mkdir()
+        g.write_text(json.dumps({"schema_version": 1, "limits": limits, "machete": {"version": "x"}}), encoding="utf-8")
+
+        def shard(crate: str, **kw: object) -> None:
+            (d / f"{crate}.json").write_text(json.dumps({"schema_version": 1, "crate": crate, **kw}), encoding="utf-8")
+
+        shard("plc-a", g9_frozen_prod_lines={"crates/plc-a/src/big.rs": 1300}, machete_known_unused=["x"])
+        shard("plc-b", g12_frozen_inline_test_lines={"crates/plc-b/src/lib.rs": 450})
+        agg = load_baseline(g)
+        check("shards aggregate into the flat shape",
+              agg["g9_frozen_prod_lines"] == {"crates/plc-a/src/big.rs": 1300}
+              and agg["g12_frozen_inline_test_lines"] == {"crates/plc-b/src/lib.rs": 450}
+              and agg["machete"] == {"version": "x", "known_unused": {"plc-a": ["x"]}}
+              and agg["crate_shards"] == ["plc-a", "plc-b"])
+        shard("plc-b", g12_frozen_inline_test_lines={"crates/plc-a/src/lib.rs": 450})
+        try:
+            load_baseline(g)
+            check("cross-crate shard entry rejected", False)
+        except BaselineError:
+            pass
+        shard("plc-b")
+        g.write_text(json.dumps({"schema_version": 1, "limits": limits, "g9_frozen_prod_lines": {}}), encoding="utf-8")
+        try:
+            load_baseline(g)
+            check("per-crate key in the global baseline rejected", False)
+        except BaselineError:
+            pass
+
     # --- the real baseline file stays sane -------------------------------------------
     try:
         real = load_baseline()
@@ -558,6 +689,8 @@ def self_test() -> int:
         check("real frozen entries are all above their caps",
               all(v > 1200 for v in real["g9_frozen_prod_lines"].values())
               and all(v > 400 for v in real["g12_frozen_inline_test_lines"].values()))
+        check("every real shard belongs to an existing crate",
+              set(real["crate_shards"]) <= set(crate_names(ROOT)))
     except (OSError, ValueError, KeyError) as exc:
         check(f"bloat_baseline.json loads ({exc})", False)
 
@@ -576,7 +709,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
-    baseline = load_baseline()
+    try:
+        baseline = load_baseline(BASELINE_PATH)
+    except BaselineError as exc:
+        print(f"bloat baseline: ERROR - {exc}")
+        return 2
     if args.print_baseline:
         print(json.dumps(measured_baseline(measure_tree(ROOT), baseline["limits"]), indent=2))
         return 0

@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "crate": "plc-sim",
+  "g9_frozen_prod_lines": {},
+  "g12_frozen_inline_test_lines": {
+    "crates/plc-sim/src/lib.rs": 544
+  },
+  "machete_known_unused": []
+}

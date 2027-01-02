@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "source": "crates/plc-cli/src/mcp.rs",
+  "mcp_tools": [
+    "plc_inspect",
+    "plc_lint",
+    "plc_diff",
+    "plc_render",
+    "plc_convert",
+    "plc_sim_probe",
+    "plc_export_st",
+    "plc_sim_run",
+    "plc_decompile",
+    "plc_eval"
+  ]
+}

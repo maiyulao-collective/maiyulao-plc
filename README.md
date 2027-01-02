@@ -47,9 +47,11 @@ AI 驱动的无头 PLC 核心引擎（Rust，`AGPL-3.0-only`）——面向 AI A
 | `sim-probe` | 真实探测外部 IronPLC CLI | 0 |
 | `mcp` | 启动官方 `rmcp` stdio MCP Server | 0 |
 
-## MCP 工具（8 个）
+## MCP 工具（10 个）
 
-`plc_inspect`、`plc_lint`、`plc_diff`、`plc_render`、`plc_convert`、`plc_sim_probe`、`plc_export_st`、`plc_sim_run`——与 CLI 共享同一套 Rust 核心类型。
+`plc_inspect`、`plc_lint`、`plc_diff`、`plc_render`、`plc_convert`、`plc_sim_probe`、`plc_export_st`、`plc_sim_run`、`plc_decompile`、`plc_eval`——与 CLI 共享同一套 Rust 核心类型。
+
+`plc_eval` 需要以 `js-vm` feature 构建，否则如实返回 `TOOL_UNAVAILABLE`。工具数与名单由 `scripts/ci/verify_stability_locks.py` 对照 `crates/plc-cli/src/mcp.rs` 静态校验，漂移即失败。
 
 ## 快速开始
 

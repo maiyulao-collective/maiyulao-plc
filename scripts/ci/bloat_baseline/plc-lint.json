@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "crate": "plc-lint",
+  "_doc": "Known unused dependencies, shrink-only. plc-lint declares thiserror but never uses it (grep: 0 references at 0d4383e); removing it touches crates/plc-lint/Cargo.toml, which is outside the G9-G12 PR scope; drop the entry in the PR that removes the dependency.",
+  "g9_frozen_prod_lines": {
+    "crates/plc-lint/src/lib.rs": 1286
+  },
+  "g12_frozen_inline_test_lines": {
+    "crates/plc-lint/src/lib.rs": 1266
+  },
+  "machete_known_unused": [
+    "thiserror"
+  ]
+}

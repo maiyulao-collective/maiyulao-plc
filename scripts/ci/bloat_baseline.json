@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "_doc": "Ratchet baseline for scripts/ci/verify_bloat_gates.py (G9-G12). Values may only go DOWN: lower them in the PR that shrinks a file (--strict-ratchet fails on stale entries); never raise them, split the file instead. Regenerate the G9/G12 maps with --print-baseline.",
+  "_doc": "Global half of the G9-G12 ratchet baseline for scripts/ci/verify_bloat_gates.py: only workspace-wide values live here (limits, jscpd caps, cargo-machete version). Per-crate frozen files (g9_frozen_prod_lines / g12_frozen_inline_test_lines) and known-unused dependencies live in scripts/ci/bloat_baseline/<crate>.json, so PRs on different crates never touch the same baseline file. Values may only go DOWN: lower them in the PR that shrinks a file (--strict-ratchet fails on stale entries); never raise them, split the file instead. Regenerate the G9/G12 maps with --print-baseline and copy each path into its crate's shard.",
   "measured_at": {
     "commit": "0d4383e",
     "g9_g12": "python3 scripts/ci/verify_bloat_gates.py --print-baseline (production lines = physical lines minus inline #[cfg(test)] items, comments/strings lexed away)",
@@ -9,21 +9,6 @@
   "limits": {
     "new_prod_file_max_lines": 1200,
     "new_inline_test_max_lines": 400
-  },
-  "g9_frozen_prod_lines": {
-    "crates/plc-io/src/plcopen_graph.rs": 1381,
-    "crates/plc-io/src/simaticml.rs": 1499,
-    "crates/plc-lint/src/lib.rs": 1286,
-    "crates/plc-render/src/lib.rs": 2187
-  },
-  "g12_frozen_inline_test_lines": {
-    "crates/plc-io/src/lib.rs": 624,
-    "crates/plc-io/src/load.rs": 516,
-    "crates/plc-io/src/simaticml.rs": 544,
-    "crates/plc-lint/src/lib.rs": 1266,
-    "crates/plc-render/src/lib.rs": 551,
-    "crates/plc-render/src/view.rs": 555,
-    "crates/plc-sim/src/lib.rs": 544
   },
   "jscpd": {
     "version": "5.5.0",
@@ -37,11 +22,6 @@
   },
   "machete": {
     "version": "0.10.1",
-    "_doc": "Known unused dependencies, shrink-only. plc-lint declares thiserror but never uses it (grep: 0 references at 0d4383e); removing it touches crates/plc-lint/Cargo.toml, which is outside the G9-G12 PR scope.",
-    "known_unused": {
-      "plc-lint": [
-        "thiserror"
-      ]
-    }
+    "_doc": "Known unused dependencies are per crate: `machete_known_unused` in scripts/ci/bloat_baseline/<crate>.json, shrink-only."
   }
 }
