@@ -946,32 +946,39 @@ pub fn import_structured_text(src: &str, fallback_name: &str) -> Result<Project,
                 fallback_name,
                 format!("iec61131 parser diagnostic: {err}"),
             ));
-            // Keep the POU kind the source declares: a FUNCTION_BLOCK that the
-            // parser rejects (e.g. on `T#3S`) must not be reported as a PROGRAM.
-            let (kind, name) = match twincat_decl::parse_st_pou_head(src) {
-                Some((kind, name)) => {
-                    let name = name.unwrap_or_else(|| fallback_name.to_string());
-                    (kind, name)
-                }
-                None => {
-                    project.warnings.push(ConversionWarning::warn(
-                        "ST_POU_KIND_DEFAULTED",
-                        fallback_name,
-                        "no leading PROGRAM / FUNCTION_BLOCK / FUNCTION keyword found after \
-                         comments and pragmas; POU kind defaulted to Program",
-                    ));
-                    (PouKind::Program, fallback_name.to_string())
-                }
-            };
-            project.pous.push(Pou {
-                name,
-                kind,
-                language: PouLanguage::St,
-                return_type: None,
-                variables: Vec::new(),
-                body: PouBody::StructuredText(src.to_string()),
-                span: None,
-            });
+            // Keep every POU the source declares, with its own kind: a
+            // FUNCTION_BLOCK the parser rejects (e.g. on `T#3S`) must not be
+            // reported as a PROGRAM, and a PROGRAM after it must not vanish.
+            let mut heads = twincat_decl::parse_st_pou_heads(src);
+            if heads.is_empty() {
+                project.warnings.push(ConversionWarning::warn(
+                    "ST_POU_KIND_DEFAULTED",
+                    fallback_name,
+                    "no leading PROGRAM / FUNCTION_BLOCK / FUNCTION keyword found after \
+                     comments and pragmas; POU kind defaulted to Program",
+                ));
+                heads.push((PouKind::Program, None));
+            }
+            let single = heads.len() == 1;
+            for (idx, (kind, name)) in heads.into_iter().enumerate() {
+                let name = name.unwrap_or_else(|| {
+                    if single {
+                        fallback_name.to_string()
+                    } else {
+                        format!("{fallback_name}_{idx}")
+                    }
+                });
+                // Like a clean parse, every POU of the unit shares its source.
+                project.pous.push(Pou {
+                    name,
+                    kind,
+                    language: PouLanguage::St,
+                    return_type: None,
+                    variables: Vec::new(),
+                    body: PouBody::StructuredText(src.to_string()),
+                    span: None,
+                });
+            }
         }
     }
     Ok(project)

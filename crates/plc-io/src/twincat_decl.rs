@@ -393,30 +393,21 @@ pub(crate) fn parse_pou_header(decl: &str) -> Option<(PouKind, Option<String>)> 
     Some((kind, return_type))
 }
 
-/// Read the POU kind and declared name from the first code keyword of a whole
-/// Structured Text compilation unit, after leading comments and pragmas.
-///
-/// Used by the ST importer when `iec61131::Parser` rejects the unit, so the
-/// POU keeps the kind the source actually declares instead of a default.
-/// Only an exact `PROGRAM` / `FUNCTION_BLOCK` / `FUNCTION` first keyword
-/// counts; anything else (`TYPE`, `VAR_GLOBAL`, `CONFIGURATION`, bare
-/// statements, empty input) yields `None`. The name is `None` when the word
-/// after the keyword (and any access modifiers) is not an identifier.
-pub(crate) fn parse_st_pou_head(src: &str) -> Option<(PouKind, Option<String>)> {
-    let stripped = Stripped::new(src);
-    let line = stripped
-        .code
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?;
-    let mut words = line.split_whitespace();
-    let kind = match words.next()?.to_ascii_uppercase().as_str() {
-        "PROGRAM" => PouKind::Program,
-        "FUNCTION_BLOCK" => PouKind::FunctionBlock,
-        "FUNCTION" => PouKind::Function,
-        _ => return None,
-    };
-    let name = words
+/// Exact (case-insensitive) POU keyword of a Structured Text word.
+fn st_pou_keyword(word: &str) -> Option<PouKind> {
+    match word.to_ascii_uppercase().as_str() {
+        "PROGRAM" => Some(PouKind::Program),
+        "FUNCTION_BLOCK" => Some(PouKind::FunctionBlock),
+        "FUNCTION" => Some(PouKind::Function),
+        _ => None,
+    }
+}
+
+/// Declared POU name from the rest of the header line after its keyword,
+/// skipping access modifiers; `None` when that word is not an identifier.
+fn st_pou_name(rest: &str) -> Option<String> {
+    let mut words = rest.split_whitespace();
+    words
         .find(|w| {
             !matches!(
                 w.to_ascii_uppercase().as_str(),
@@ -425,8 +416,73 @@ pub(crate) fn parse_st_pou_head(src: &str) -> Option<(PouKind, Option<String>)> 
         })
         .map(|w| w.split([':', ';', '(']).next().unwrap_or_default())
         .filter(|w| is_identifier(w))
-        .map(str::to_string);
-    Some((kind, name))
+        .map(str::to_string)
+}
+
+/// `(byte offset, word)` of every identifier-character run in one line of
+/// comment-free code, skipping the contents of `'...'` / `"..."` literals.
+fn st_code_words(line: &str) -> Vec<(usize, &str)> {
+    let bytes = line.as_bytes();
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            i = line[i + 1..]
+                .find(b as char)
+                .map_or(bytes.len(), |off| i + 1 + off + 1);
+        } else if is_ident_byte(b) {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            words.push((start, &line[start..i]));
+        } else {
+            i += 1;
+        }
+    }
+    words
+}
+
+/// Read the kind and declared name of every POU header in a whole Structured
+/// Text compilation unit, in source order, ignoring comments, pragmas and
+/// string literals.
+///
+/// Used by the ST importer when `iec61131::Parser` rejects the unit, so each
+/// POU keeps the kind the source actually declares instead of a default and a
+/// `FUNCTION_BLOCK ... END_FUNCTION_BLOCK PROGRAM Main ...` unit still yields
+/// its `PROGRAM`. The first code word must be an exact `PROGRAM` /
+/// `FUNCTION_BLOCK` / `FUNCTION` keyword; anything else (`TYPE`,
+/// `VAR_GLOBAL`, `CONFIGURATION`, bare statements, empty input) yields an
+/// empty list. After that every further exact POU keyword starts the next
+/// POU (`END_*`, `PROGRAMS`, `FUNCTION_BLOCKX` do not). A name is `None` when
+/// the word after the keyword (and any access modifiers) on the header line is
+/// not an identifier.
+pub(crate) fn parse_st_pou_heads(src: &str) -> Vec<(PouKind, Option<String>)> {
+    let stripped = Stripped::new(src);
+    let mut heads = Vec::new();
+    let mut seen_code = false;
+    for line in stripped.code.lines() {
+        for (at, word) in st_code_words(line) {
+            let kind = st_pou_keyword(word);
+            if !seen_code {
+                seen_code = true;
+                // The unit must open with the keyword itself, not with code
+                // such as `@@@ FUNCTION_BLOCK` in front of it.
+                if kind.is_none() || !line[..at].trim().is_empty() {
+                    return Vec::new();
+                }
+            }
+            if let Some(kind) = kind {
+                heads.push((kind, st_pou_name(&line[at + word.len()..])));
+            }
+        }
+        if !seen_code && !line.trim().is_empty() {
+            // Code with no identifier at all (e.g. `@@@`) before any keyword.
+            return Vec::new();
+        }
+    }
+    heads
 }
 
 /// Extract `TYPE ... END_TYPE` definitions (struct, union, enum, alias).
