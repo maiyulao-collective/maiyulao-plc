@@ -39,6 +39,7 @@ pub mod load;
 mod plcopen_export;
 mod plcopen_graph;
 mod plcopen_ld_export;
+mod plcopen_retain;
 pub mod simaticml;
 mod twincat_decl;
 pub mod vendor_export;
@@ -49,7 +50,9 @@ pub use load::{
     load_project as load_project_ir, load_project_with_budget as load_project_ir_with_budget,
     LoadOpts, LoadSource,
 };
-pub use plcopen_export::{export_plcopen_xml_with_warnings, TC6_NAMESPACE};
+pub use plcopen_export::{
+    export_plcopen_xml_with_extras, export_plcopen_xml_with_warnings, TC6_NAMESPACE,
+};
 pub use simaticml::import_simaticml_xml;
 pub use vendor_export::{export_l5x, export_simaticml, export_twincat, VendorExport, VendorFormat};
 

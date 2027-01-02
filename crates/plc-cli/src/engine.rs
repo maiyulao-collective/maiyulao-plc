@@ -12,6 +12,7 @@
 //!   the key hashes the raw bytes, so an edited file is never served stale.
 
 use plc_io::{detect_format, load_project_ir_with_budget, LoadOpts, SemIrCache};
+use plc_ir::proj::ProjExtras;
 use plc_ir::{
     DegradedEntry, DialectProfile, FuelBudget, PlcError, PlcErrorCode, PouBody, Project, SemIR,
 };
@@ -236,21 +237,32 @@ fn with_default_path(e: PlcError, path: &Path) -> PlcError {
 
 /// `L0` load through `plc_io::load_project_ir_with_budget`, projected onto the
 /// legacy [`Project`] for the consumers that still take one (`diff_projects`,
-/// PLCopen / IR JSON export, ST export), recording a `load` step and the
-/// import warnings as lineage.
+/// IR JSON export), recording a `load` step and the import warnings as lineage.
 pub fn load_project_view_traced(
     path: &Path,
     cfg: &LoadConfig,
     budget: &mut FuelBudget,
     trace: &mut RequestTrace,
 ) -> Result<Project, PlcError> {
-    let proj = trace.stage("load", budget, |b| {
+    load_project_parts_traced(path, cfg, budget, trace).map(|(proj, _)| proj)
+}
+
+/// Like [`load_project_view_traced`], plus the `L0`-only [`ProjExtras`] (retain
+/// flags, bags) the legacy [`Project`] cannot carry, for the exporters that must
+/// not drop them (ST, PLCopen).
+pub fn load_project_parts_traced(
+    path: &Path,
+    cfg: &LoadConfig,
+    budget: &mut FuelBudget,
+    trace: &mut RequestTrace,
+) -> Result<(Project, ProjExtras), PlcError> {
+    let (proj, extras) = trace.stage("load", budget, |b| {
         load_project_ir_with_budget(path, &cfg.base_opts(), b)
-            .map(|ir| ir.to_project())
+            .map(plc_ir::ProjIR::into_parts)
             .map_err(|e| with_default_path(e, path))
     })?;
     trace.nodes_of("load", &proj.warnings, "flagged");
-    Ok(proj)
+    Ok((proj, extras))
 }
 
 // ---------------------------------------------------------------------------

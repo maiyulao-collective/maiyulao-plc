@@ -25,7 +25,9 @@ pub use ironplc_vm::{
 };
 pub use plant::PlantRule;
 pub use semir::{run_semir_scenario, SEMIR_ARENA_MAX_BYTES};
-pub use st_export::{export_project_st, export_project_st_with_warnings, StExport};
+pub use st_export::{
+    export_project_st, export_project_st_with_extras, export_project_st_with_warnings, StExport,
+};
 
 use fb::{unsupported_reason, FbRuntime, ProcessImage};
 use plant::Plant;

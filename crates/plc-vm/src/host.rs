@@ -275,12 +275,14 @@ fn encode(ir: &ProjIR, format: &str, budget: &mut FuelBudget) -> Result<(String,
             json!([]),
         ),
         "xml" => {
-            let (xml, w) = plc_io::export_plcopen_xml_with_warnings(&ir.to_project())
+            let (project, extras) = ir.clone().into_parts();
+            let (xml, w) = plc_io::export_plcopen_xml_with_extras(&project, &extras)
                 .map_err(|e| PlcError::new(PlcErrorCode::UnsupportedConstruct, e.to_string()))?;
             (xml, to_json(&w)?)
         }
         "st" => {
-            let st = plc_sim::export_project_st_with_warnings(&ir.to_project());
+            let (project, extras) = ir.clone().into_parts();
+            let st = plc_sim::export_project_st_with_extras(&project, &extras);
             (st.source, to_json(&st.warnings)?)
         }
         other => {
