@@ -39,6 +39,7 @@ pub mod load;
 mod plcopen_export;
 mod plcopen_graph;
 mod plcopen_ld_export;
+mod plcopen_sfc;
 pub mod simaticml;
 mod twincat_decl;
 pub mod vendor_export;
@@ -391,7 +392,7 @@ pub fn import_plcopen_xml(xml: &str, fallback_name: &str) -> Result<Project, IoE
             } else if let Some(sfc_node) =
                 body_node.children().find(|n| n.tag_name().name() == "SFC")
             {
-                let chart = plcopen_graph::import_sfc(sfc_node, &name, &mut project.warnings);
+                let chart = plcopen_sfc::import_sfc(sfc_node, &name, &mut project.warnings);
                 for section in ["actions", "transitions"] {
                     if let Some(sec) = pou_node.children().find(|n| n.tag_name().name() == section)
                     {

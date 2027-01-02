@@ -749,3 +749,148 @@ fn semantic_fingerprint_detects_a_real_edit() {
     assert!(ir.edit_pou(&target, |p| p.body = PouBody::Empty));
     assert_ne!(before, sem(&ir).semantic_fingerprint());
 }
+
+// ---------------------------------------------------------------------------
+// SFC `<condition negated="true">` (Issue #41)
+// ---------------------------------------------------------------------------
+
+/// Two-step SFC whose first transition carries `cond` (attributes + body).
+fn sfc_with_condition(cond_attrs: &str, cond_body: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<project xmlns="http://www.plcopen.org/xml/tc6_0201" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <fileHeader companyName="x" productName="x" productVersion="1" creationDateTime="2027-01-01T00:00:00"/>
+  <contentHeader name="NegCond"/>
+  <types><dataTypes/><pous>
+  <pou name="Seq" pouType="program">
+    <interface><localVars>
+      <variable name="Busy"><type><BOOL/></type></variable>
+      <variable name="Jam"><type><BOOL/></type></variable>
+      <variable name="Done"><type><BOOL/></type></variable>
+    </localVars></interface>
+    <body><SFC>
+      <step localId="1" name="Idle" initialStep="true"><connectionPointOut formalParameter="sfc"/></step>
+      <inVariable localId="10"><connectionPointOut/><expression>Busy</expression></inVariable>
+      <inVariable localId="11"><connectionPointOut/><expression>Jam</expression></inVariable>
+      <transition localId="2">
+        <connectionPointIn><connection refLocalId="1"/></connectionPointIn><connectionPointOut/>
+        <condition{cond_attrs}>{cond_body}</condition>
+      </transition>
+      <step localId="3" name="Work"><connectionPointIn><connection refLocalId="2"/></connectionPointIn><connectionPointOut formalParameter="sfc"/></step>
+      <transition localId="4">
+        <connectionPointIn><connection refLocalId="3"/></connectionPointIn><connectionPointOut/>
+        <condition><inline name="T_done"><ST><xhtml:p>Done</xhtml:p></ST></inline></condition>
+      </transition>
+      <jumpStep localId="5" targetName="Idle"><connectionPointIn><connection refLocalId="4"/></connectionPointIn></jumpStep>
+    </SFC></body>
+  </pou></pous></types>
+  <instances><configurations/></instances>
+</project>
+"#
+    )
+}
+
+const INLINE_BUSY: &str = r#"<inline name="T_notBusy"><ST><xhtml:p>Busy</xhtml:p></ST></inline>"#;
+
+/// `(from, to, condition)` triples of the `Seq` chart.
+fn seq_transitions(project: &Project) -> Vec<(String, String, String)> {
+    let PouBody::Sfc(chart) = &pou(project, "Seq").body else {
+        panic!("Seq must be SFC");
+    };
+    sfc_signature(chart).1
+}
+
+fn idle_to_work(project: &Project) -> String {
+    seq_transitions(project)
+        .into_iter()
+        .find(|(f, t, _)| f == "Idle" && t == "Work")
+        .map(|(_, _, c)| c)
+        .unwrap_or_else(|| panic!("Idle -> Work missing: {:?}", seq_transitions(project)))
+}
+
+#[test]
+fn negated_sfc_condition_is_lowered_as_not_and_survives_a_round_trip() {
+    let neg = sfc_with_condition(r#" negated="true""#, INLINE_BUSY);
+    let (ir1, ir2, xml1) = round_trip(&neg);
+    assert_eq!(idle_to_work(&ir1), "NOT (Busy)");
+    // The sibling transition without the flag is untouched.
+    assert!(seq_transitions(&ir1).contains(&(
+        "Work".to_string(),
+        "Idle".to_string(),
+        "Done".to_string()
+    )));
+    let note = ir1
+        .warnings
+        .iter()
+        .find(|w| w.code == "PLCOPEN_SFC_CONDITION_NEGATED")
+        .unwrap_or_else(|| panic!("negation must be reported: {:?}", ir1.warnings));
+    assert_eq!(note.severity, plc_ir::Severity::Info, "{note:?}");
+    assert!(note.message.contains("localId=2"), "{note:?}");
+    // Exported back as an explicit inversion, then re-imported unchanged.
+    assert!(xml1.contains("NOT (Busy)"), "{xml1}");
+    assert_eq!(idle_to_work(&ir2), "NOT (Busy)");
+    assert_equivalent(&ir1, &ir2);
+
+    // Without the flag the same chart keeps the positive condition.
+    let pos = import_plcopen_xml(&sfc_with_condition("", INLINE_BUSY), "x").expect("import");
+    assert_eq!(idle_to_work(&pos), "Busy");
+    assert!(!has_warning(&pos, "PLCOPEN_SFC_CONDITION_NEGATED"));
+    assert_ne!(seq_transitions(&pos), seq_transitions(&ir1));
+}
+
+#[test]
+fn negated_flag_applies_to_every_condition_form() {
+    let cases = [
+        // xsd:boolean also spells true as "1".
+        (r#" negated="1""#, INLINE_BUSY, "NOT (Busy)"),
+        (
+            r#" negated="true""#,
+            r#"<reference name="T_busy"/>"#,
+            "NOT (T_busy)",
+        ),
+        (
+            r#" negated="true""#,
+            r#"<connectionPointIn><connection refLocalId="10"/><connection refLocalId="11"/></connectionPointIn>"#,
+            "NOT (Busy OR Jam)",
+        ),
+        // Explicit false / padded values behave like the default.
+        (r#" negated="false""#, INLINE_BUSY, "Busy"),
+        (r#" negated=" true ""#, INLINE_BUSY, "NOT (Busy)"),
+    ];
+    for (attrs, body, expected) in cases {
+        let ir = import_plcopen_xml(&sfc_with_condition(attrs, body), "x").expect("import");
+        assert_eq!(idle_to_work(&ir), expected, "attrs={attrs} body={body}");
+        assert_eq!(
+            has_warning(&ir, "PLCOPEN_SFC_CONDITION_NEGATED"),
+            expected.starts_with("NOT"),
+            "attrs={attrs}: {:?}",
+            ir.warnings
+        );
+    }
+}
+
+#[test]
+fn negated_empty_condition_stays_false_and_is_reported() {
+    let ir =
+        import_plcopen_xml(&sfc_with_condition(r#" negated="true""#, ""), "x").expect("import");
+    assert_eq!(idle_to_work(&ir), "FALSE");
+    assert!(!has_warning(&ir, "PLCOPEN_SFC_CONDITION_NEGATED"));
+    let missing = ir
+        .warnings
+        .iter()
+        .find(|w| w.code == "PLCOPEN_SFC_CONDITION_MISSING")
+        .unwrap_or_else(|| panic!("missing condition must warn: {:?}", ir.warnings));
+    assert_eq!(missing.severity, plc_ir::Severity::Warning);
+    assert!(missing.message.contains("negated"), "{missing:?}");
+}
+
+#[test]
+fn negated_sfc_condition_is_not_lossy_under_strict_load() {
+    let neg = sfc_with_condition(r#" negated="true""#, INLINE_BUSY);
+    let strict = LoadOpts {
+        strict_lossy: true,
+        ..LoadOpts::default()
+    };
+    let ir = load_ir(&neg, &strict).to_project();
+    assert_eq!(idle_to_work(&ir), "NOT (Busy)");
+}
