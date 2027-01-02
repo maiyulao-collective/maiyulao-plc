@@ -1,0 +1,88 @@
+name: 开发任务（带任务边界）
+description: 给人或 AI Agent 派发的一张可并行开发单。先把边界写死，避免多个泳道撞文件。见 docs/PARALLEL_LANES.md。
+title: "<type>(<scope>): <一句话说明>"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **1 crate = 1 并发泳道。** `plc-io` / `plc-render` / `plc-lint` / `plc-sim` 可以并行；
+        动 `ProjIR` / `SemIR` / `ExecIR` / `ViewIR` 等跨 crate IR 的改动必须拆成独立的先行 PR，合入后各泳道再 rebase。
+        建隔离工作区：`scripts/dev/new_worktree.sh --issue <N> --crate <泳道> <name>`。
+  - type: input
+    id: parent
+    attributes:
+      label: 上级跟踪单（可选）
+      placeholder: "#31"
+    validations:
+      required: false
+  - type: dropdown
+    id: target_crate
+    attributes:
+      label: 目标 crate / 泳道
+      description: 只选一个。需要跨多个业务 crate 时，请先拆单。
+      options:
+        - plc-io
+        - plc-render
+        - plc-lint
+        - plc-sim
+        - plc-vm
+        - plc-cli
+        - plc-ir（跨 crate IR 变更，独立先行 PR）
+        - tooling（scripts/**、.github/**）
+        - docs
+        - corpus
+        - deps（依赖升级独占泳道：Cargo.lock / workspace 依赖）
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标与背景
+      description: 要解决什么问题、怎么复现、做完是什么样。
+    validations:
+      required: true
+  - type: textarea
+    id: allowed_paths
+    attributes:
+      label: 允许改动路径
+      description: 用 glob 列出，一行一个。超出范围的改动请另开单。
+      placeholder: |
+        crates/plc-io/**
+        tests/fixtures/plc-io/**
+    validations:
+      required: true
+  - type: textarea
+    id: forbidden_shared_files
+    attributes:
+      label: 禁止改动的共享文件
+      description: 这些文件多个泳道都会碰，业务单默认不许改。确需改动请单独开 deps / tooling / plc-ir 单。
+      value: |
+        Cargo.lock 与根 Cargo.toml 的 [workspace.dependencies]（走 deps 独占泳道）
+        crates/plc-ir/**（走 plc-ir 先行 PR）
+        scripts/ci/*baseline*（只许下调，不许上调）
+        docs/ARCHITECTURE_SPEC_V1.md（已冻结）
+        CHANGELOG.md
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance_commands
+    attributes:
+      label: 验收命令
+      description: 交付前必须全部跑绿的命令。
+      render: bash
+      value: |
+        cargo fmt --all -- --check
+        cargo clippy --workspace --all-targets -- -D warnings
+        cargo test -p <crate>
+        python3 scripts/ci/verify_architecture_gates.py --strict-ratchet
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 派单自查
+      options:
+        - label: 只涉及一条泳道；跨 crate IR 变更已拆成先行 PR
+          required: true
+        - label: 新功能已写明日志、trace.step / trace.node、测试 / CI / 稳定性锁的补齐要求（AGENTS.md 规则 8）
+          required: false
