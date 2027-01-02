@@ -14,6 +14,10 @@
 //!   per-scan assignment (`Motor := ...;`), `OTN` assigns the negation, and
 //!   `OTL`/`OTU` become `IF cond THEN X := TRUE/FALSE; END_IF;`. Edge contacts
 //!   use generated `R_TRIG`/`F_TRIG` instances called at the start of the rung.
+//!   The Rockwell Logix `ONS` one-shot (imported from L5X) samples the
+//!   rung-condition-in, not an operand: it becomes a generated `BOOL`
+//!   (`mlp_r<n>_os<k> := rung_in AND NOT Storage; Storage := rung_in;`) in
+//!   rung order, so the storage bit is really written.
 //!   Rungs with several outputs latch intermediate power flow into generated
 //!   `BOOL` helpers so later writes inside the rung cannot change earlier
 //!   conditions (matching the left-to-right evaluator).
@@ -29,8 +33,8 @@
 //!   warning is recorded for each of them.
 
 use plc_ir::{
-    CoilKind, ContactKind, ConversionWarning, DataTypeDef, LdNode, Pou, PouBody, PouKind, Project,
-    Rung, Tag, VarScope,
+    logix_ons_storage, CoilKind, ContactKind, ConversionWarning, DataTypeDef, LdNode, Pou, PouBody,
+    PouKind, Project, Rung, Tag, VarScope,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -859,13 +863,17 @@ impl BExpr {
     }
 }
 
-/// Coils, the only nodes that write state in the lowered ST (blocks are TODO comments).
+/// Nodes that write state in the lowered ST: coils and the Logix `ONS`, which
+/// writes its storage bit (other blocks are TODO comments).
 fn count_effects(node: &LdNode) -> usize {
     match node {
         LdNode::Series { items } => items.iter().map(count_effects).sum(),
         LdNode::Parallel { branches } => branches.iter().map(count_effects).sum(),
         LdNode::Coil { .. } => 1,
-        LdNode::Contact { .. } | LdNode::Block { .. } | LdNode::Empty => 0,
+        LdNode::Block { name, inputs, .. } => {
+            usize::from(logix_ons_storage(name, inputs).is_some())
+        }
+        LdNode::Contact { .. } | LdNode::Empty => 0,
     }
 }
 
@@ -934,6 +942,38 @@ impl RungCtx<'_> {
         let q = format!("{inst}.Q");
         self.helpers.stable.insert(q.clone());
         BExpr::Var(q)
+    }
+
+    /// Rockwell Logix `ONS`: one-shot on the rung-condition-in (`power`), with
+    /// the storage bit written in rung order like the instruction does.
+    fn one_shot(&mut self, id: &str, storage: &str, power: BExpr) -> BExpr {
+        let bit = sanitize_operand(
+            storage,
+            &format!("{}/blocks/{id}", self.path),
+            self.warnings,
+        );
+        let out = self
+            .helpers
+            .alloc(format!("mlp_r{}_os{}", self.ri, self.edge_counter), "BOOL");
+        self.edge_counter += 1;
+        let fired = BExpr::and(power.clone(), BExpr::Var(bit.clone()).negate());
+        self.stmts.push(format!(
+            "{out} := {}; (* ONS one-shot {} on rung-in, storage bit {bit} *)",
+            fired.render(),
+            comment_safe(id)
+        ));
+        self.stmts.push(format!("{bit} := {};", power.render()));
+        if self.in_function {
+            self.warnings.push(ConversionWarning::warn(
+                "ST_EXPORT_EDGE_IN_FUNCTION",
+                format!("{}/blocks/{id}", self.path),
+                format!(
+                    "ONS storage bit '{bit}' must keep its value between calls, which a FUNCTION local cannot"
+                ),
+            ));
+        }
+        self.helpers.stable.insert(out.clone());
+        BExpr::Var(out)
     }
 
     fn lower(&mut self, node: &LdNode, power: BExpr) -> BExpr {
@@ -1021,7 +1061,12 @@ impl RungCtx<'_> {
                 self.stmts.push(stmt);
                 p
             }
-            LdNode::Block { id, .. } => {
+            LdNode::Block {
+                id, name, inputs, ..
+            } => {
+                if let Some(bit) = logix_ons_storage(name, inputs) {
+                    return self.one_shot(id, bit, power);
+                }
                 self.stmts.push(format!(
                     "(* TODO: unsupported LD function block (id {}) not lowered to ST: {} *)",
                     comment_safe(id),

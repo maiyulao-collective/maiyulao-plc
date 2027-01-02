@@ -385,6 +385,37 @@ pub struct PinBinding {
     pub operand: String,
 }
 
+/// Block name of the Rockwell Logix `ONS` one-shot instruction.
+///
+/// The L5X importer lowers `ONS(bit)` to an anonymous [`LdNode::Block`] with
+/// this name and a single [`LOGIX_ONS_STORAGE_PIN`] input. `ONS` is an
+/// edge detector on its **rung-condition-in**, not on its operand: it passes
+/// power for exactly one scan when the power flow reaching it rises, and the
+/// instruction itself writes the storage bit
+/// (`out := rung_in AND NOT bit; bit := rung_in`). It is therefore never an
+/// IEC rising-edge contact (`XICP(bit)`), which samples `bit` itself.
+pub const LOGIX_ONS_BLOCK: &str = "ONS";
+
+/// Input pin of a [`LOGIX_ONS_BLOCK`] block that binds its storage bit.
+pub const LOGIX_ONS_STORAGE_PIN: &str = "STORAGE";
+
+/// Storage bit of a Logix `ONS` block, given the block's `name` and `inputs`
+/// (of an [`LdNode::Block`] or an `ExecOp::Call`).
+///
+/// `None` unless `name` is [`LOGIX_ONS_BLOCK`] (case-insensitive) with exactly
+/// one non-empty [`LOGIX_ONS_STORAGE_PIN`] input.
+pub fn logix_ons_storage<'a>(name: &str, inputs: &'a [PinBinding]) -> Option<&'a str> {
+    if !name.trim().eq_ignore_ascii_case(LOGIX_ONS_BLOCK) {
+        return None;
+    }
+    match inputs {
+        [pin] if pin.pin.trim().eq_ignore_ascii_case(LOGIX_ONS_STORAGE_PIN) => {
+            Some(pin.operand.trim()).filter(|bit| !bit.is_empty())
+        }
+        _ => None,
+    }
+}
+
 /// Structured series/parallel tree representing a Ladder rung.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -792,6 +823,27 @@ fn collect_call_names(src: &str, out: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logix_ons_storage_needs_one_storage_pin() {
+        let pin = |p: &str, o: &str| PinBinding {
+            pin: p.into(),
+            operand: o.into(),
+        };
+        assert_eq!(
+            logix_ons_storage("ONS", &[pin("STORAGE", " Start_ONS ")]),
+            Some("Start_ONS")
+        );
+        assert_eq!(logix_ons_storage("ons", &[pin("storage", "b")]), Some("b"));
+        assert_eq!(logix_ons_storage("ONS", &[]), None);
+        assert_eq!(logix_ons_storage("ONS", &[pin("STORAGE", " ")]), None);
+        assert_eq!(logix_ons_storage("ONS", &[pin("IN0", "b")]), None);
+        assert_eq!(
+            logix_ons_storage("ONS", &[pin("STORAGE", "a"), pin("STORAGE", "b")]),
+            None
+        );
+        assert_eq!(logix_ons_storage("R_TRIG", &[pin("STORAGE", "b")]), None);
+    }
 
     #[test]
     fn rung_canonical_text_and_tag_refs() {

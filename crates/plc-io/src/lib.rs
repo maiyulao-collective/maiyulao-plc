@@ -56,7 +56,8 @@ pub use vendor_export::{export_l5x, export_simaticml, export_twincat, VendorExpo
 use l5x::rll::{parse_rung, Operand, RungElement};
 use plc_ir::{
     CoilKind, ContactKind, ConversionWarning, LdNode, PinBinding, Pou, PouBody, PouKind,
-    PouLanguage, Project, Rung, SourceFormat, Tag, VarScope,
+    PouLanguage, Project, Rung, SourceFormat, Tag, VarScope, LOGIX_ONS_BLOCK,
+    LOGIX_ONS_STORAGE_PIN,
 };
 use roxmltree::{Document, Node};
 use std::fs;
@@ -786,10 +787,35 @@ fn lower_l5x_instruction(
             Operand::Inferred => None,
         })
         .unwrap_or_default();
+    if mnem == LOGIX_ONS_BLOCK {
+        // `ONS(bit)` one-shots its rung-condition-in and writes `bit` itself; it
+        // is not a rising-edge contact on `bit` (see `plc_ir::LOGIX_ONS_BLOCK`).
+        let inputs = if first_op.trim().is_empty() {
+            warnings.push(ConversionWarning::warn(
+                "L5X_ONS_STORAGE_MISSING",
+                path,
+                format!(
+                    "ONS ({id}) has no storage bit operand; its one-shot cannot be simulated or exported"
+                ),
+            ));
+            Vec::new()
+        } else {
+            vec![PinBinding {
+                pin: LOGIX_ONS_STORAGE_PIN.to_string(),
+                operand: first_op,
+            }]
+        };
+        return LdNode::Block {
+            id,
+            name: LOGIX_ONS_BLOCK.to_string(),
+            instance: None,
+            inputs,
+            outputs: Vec::new(),
+        };
+    }
     let (contact, coil) = match mnem.as_str() {
         "XIC" => (Some(ContactKind::Normal), None),
         "XIO" => (Some(ContactKind::Negated), None),
-        "ONS" => (Some(ContactKind::RisingEdge), None),
         "OTE" => (None, Some(CoilKind::Normal)),
         "OTL" => (None, Some(CoilKind::Set)),
         "OTU" => (None, Some(CoilKind::Reset)),

@@ -855,7 +855,8 @@ fn load_bool(state: &ScanState, key: &str, addr: Option<&PhysAddr>) -> bool {
 ///   restart (`state.prescans > 0`), which are preserved;
 /// * `RockwellLogix`: non-retentive `OTE` targets and `TON`/`TOF`/`TP`
 ///   instances are cleared, `OTL`/`OTU` targets are preserved, edge memories are
-///   preset to the current operand value (no false edge on the first scan);
+///   preset to the current operand value and `ONS` storage bits are set (no
+///   false edge / one-shot on the first scan);
 /// * `SiemensS7`: `OB100` semantics — non-retain reinitialized, DB `Retain` kept;
 /// * `IecStrict` / `TwinCat3`: baseline from the initial declarations.
 pub fn prescan(
@@ -941,6 +942,16 @@ pub fn prescan(
                         let mem = format!("__EDGE.{pou_id}.{id}");
                         state.slots.insert(mem.clone(), Value::Bool(current));
                         edge_preset.insert(mem);
+                    }
+                    // Logix `ONS`: prescan sets the storage bit so a rung that is
+                    // already true on the first scan does not fire a false one-shot.
+                    ExecOp::Call { name, inputs, .. } => {
+                        let Some(bit) = crate::logix_ons_storage(name, inputs) else {
+                            continue;
+                        };
+                        let Some(key) = resolve(bit) else { continue };
+                        store(state, &key, addr_of(&key).as_ref(), &Value::Bool(true))?;
+                        edge_preset.insert(key);
                     }
                     _ => {}
                 }
@@ -1171,6 +1182,73 @@ mod tests {
         };
         assert!(r2.preserved.contains(&"LATCHED".to_string()));
         assert_eq!(st.slots.get("LATCHED"), Some(&Value::Bool(false)));
+    }
+
+    #[test]
+    fn prescan_logix_sets_ons_storage_bits_only_for_logix() {
+        let mut project = sample_project();
+        project.global_tags.push(crate::Tag {
+            name: "Start_ONS".into(),
+            data_type: "BOOL".into(),
+            scope: crate::VarScope::Global,
+            address: None,
+            initial_value: Some("FALSE".into()),
+            comment: None,
+        });
+        if let PouBody::Ladder(rungs) = &mut project.pous[0].body {
+            rungs[0].root = LdNode::Series {
+                items: vec![
+                    LdNode::Contact {
+                        id: "c1".into(),
+                        operand: "Start".into(),
+                        contact_kind: ContactKind::Normal,
+                    },
+                    LdNode::Block {
+                        id: "o1".into(),
+                        name: crate::LOGIX_ONS_BLOCK.into(),
+                        instance: None,
+                        inputs: vec![crate::PinBinding {
+                            pin: crate::LOGIX_ONS_STORAGE_PIN.into(),
+                            operand: "Start_ONS".into(),
+                        }],
+                        outputs: vec![],
+                    },
+                    LdNode::Coil {
+                        id: "q1".into(),
+                        operand: "Motor".into(),
+                        coil_kind: CoilKind::Normal,
+                    },
+                ],
+            };
+        }
+        for (dialect, expect_set) in [
+            (DialectProfile::RockwellLogix, true),
+            (DialectProfile::IecStrict, false),
+        ] {
+            let mut p = ProjIR::from_project(&project, dialect);
+            p.global_tags[0].address = FieldValue::Inherit;
+            let Ok(sem) = freeze(&p, &FreezeOpts::default(), &mut FuelBudget::default()) else {
+                panic!("freeze")
+            };
+            let mut b = FuelBudget::default();
+            let Ok(exec) = lower_to_exec(&sem, &mut b) else {
+                panic!("lower")
+            };
+            let mut st = ScanState::new(dialect, 64);
+            let Ok(r) = prescan(&exec, &sem, &mut st, &mut b) else {
+                panic!("prescan")
+            };
+            assert_eq!(
+                st.slots.get("START_ONS"),
+                Some(&Value::Bool(expect_set)),
+                "{dialect:?}"
+            );
+            assert_eq!(
+                r.edge_preset.contains(&"START_ONS".to_string()),
+                expect_set,
+                "{dialect:?}"
+            );
+        }
     }
 
     #[test]

@@ -570,3 +570,149 @@ fn unknown_and_non_ladder_pous_are_rejected() {
     assert!(matches!(e, Some(ScenarioError::NotLadder { .. })));
     assert!(matches!(e, Some(ref e) if e.code() == PlcErrorCode::UnsupportedConstruct));
 }
+
+// ---------------------------------------------------------------------------
+// Rockwell Logix ONS one-shot (Issue #46)
+// ---------------------------------------------------------------------------
+
+fn ons(id: &str, storage: &str) -> LdNode {
+    LdNode::Block {
+        id: id.into(),
+        name: plc_ir::LOGIX_ONS_BLOCK.into(),
+        instance: None,
+        inputs: vec![PinBinding {
+            pin: plc_ir::LOGIX_ONS_STORAGE_PIN.into(),
+            operand: storage.into(),
+        }],
+        outputs: Vec::new(),
+    }
+}
+
+/// `XIC(Start_PB)ONS(Start_ONS)OTE(Pulse);` as the L5X importer lowers it.
+fn ons_project() -> Project {
+    project(
+        vec![
+            tag("Start_PB", "BOOL", None, None),
+            tag("Start_ONS", "BOOL", None, None),
+            tag("Pulse", "BOOL", None, None),
+        ],
+        vec![rung(
+            0,
+            vec![
+                xic("n0", "Start_PB"),
+                ons("n1", "Start_ONS"),
+                ote("n2", "Pulse"),
+            ],
+        )],
+    )
+}
+
+fn ons_scenario() -> Scenario {
+    let mut sc = scenario(vec![
+        step(
+            &[("Start_PB", false)],
+            &[("Pulse", false), ("Start_ONS", false)],
+        ),
+        step(
+            &[("Start_PB", true)],
+            &[("Pulse", true), ("Start_ONS", true)],
+        ),
+        step(
+            &[("Start_PB", true)],
+            &[("Pulse", false), ("Start_ONS", true)],
+        ),
+        step(
+            &[("Start_PB", false)],
+            &[("Pulse", false), ("Start_ONS", false)],
+        ),
+        step(
+            &[("Start_PB", true)],
+            &[("Pulse", true), ("Start_ONS", true)],
+        ),
+    ]);
+    sc.initial = [("Start_PB", false), ("Start_ONS", false), ("Pulse", false)]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    sc
+}
+
+#[test]
+fn logix_ons_one_shots_the_rung_condition_in_and_writes_its_storage_bit() {
+    for dialect in [DialectProfile::RockwellLogix, DialectProfile::IecStrict] {
+        let sem = freeze_project(&ons_project(), dialect);
+        let r = run(&sem, &ons_scenario());
+        assert_passed(&r);
+        assert!(
+            r.warnings.iter().all(|w| !w.contains("ONS")),
+            "{dialect:?}: {:?}",
+            r.warnings
+        );
+    }
+    // The legacy name-keyed engine shares the FB runtime and agrees.
+    let (p, sc) = (ons_project(), ons_scenario());
+    let r = match run_ld_scenario_budgeted(&p, &sc, &mut FuelBudget::default()) {
+        Ok(r) => r,
+        Err(e) => panic!("legacy engine failed: {e}"),
+    };
+    assert_passed(&r);
+}
+
+#[test]
+fn logix_prescan_sets_ons_storage_so_a_held_rung_does_not_fire() {
+    let sem = freeze_project(&ons_project(), DialectProfile::RockwellLogix);
+    let r = run(
+        &sem,
+        &scenario(vec![
+            step(
+                &[("Start_PB", true)],
+                &[("Pulse", false), ("Start_ONS", true)],
+            ),
+            step(
+                &[("Start_PB", false)],
+                &[("Pulse", false), ("Start_ONS", false)],
+            ),
+            step(&[("Start_PB", true)], &[("Pulse", true)]),
+        ]),
+    );
+    assert_passed(&r);
+    let Some(pre) = r.prescan.as_ref() else {
+        panic!("missing prescan report")
+    };
+    assert!(
+        pre.edge_preset.contains(&"START_ONS".to_string()),
+        "{pre:?}"
+    );
+}
+
+#[test]
+fn ons_without_a_storage_bit_is_reported_and_passes_power() {
+    let mut p = ons_project();
+    if let PouBody::Ladder(rungs) = &mut p.pous[0].body {
+        rungs[0] = rung(
+            0,
+            vec![
+                xic("n0", "Start_PB"),
+                LdNode::Block {
+                    id: "n1".into(),
+                    name: "ONS".into(),
+                    instance: None,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                },
+                ote("n2", "Pulse"),
+            ],
+        );
+    }
+    let sem = freeze_project(&p, DialectProfile::RockwellLogix);
+    let r = run(
+        &sem,
+        &scenario(vec![step(&[("Start_PB", true)], &[("Pulse", true)])]),
+    );
+    assert_passed(&r);
+    assert!(
+        r.warnings.iter().any(|w| w.contains("ONS")),
+        "{:?}",
+        r.warnings
+    );
+}
