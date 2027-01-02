@@ -1,0 +1,45 @@
+# Dependabot（Issue #33 / #31 第 4 组：协作骨架）。
+#
+# * github-actions：维护 .github/workflows/*.yml 里已钉死的 40 位 commit SHA。Dependabot 会同步改写
+#   SHA 与行尾 `# vX.Y.Z` 注释，scripts/ci/tests/test_workflows.py 继续校验「SHA 钉死 + 同一 Action 全仓同一 SHA」。
+#   全部 Action 合成一个 PR，避免同一 Action 在不同 workflow 里被拆成多个 SHA。
+# * cargo：依赖升级走「依赖升级独占泳道」（Cargo.lock 不可拆），业务 PR 禁止顺手 bump 依赖；
+#   升级 PR 必须照常通过 ci.yml（cargo deny）与 security.yml（cargo audit）。
+#   `qa-agent-vm` 按 docs/ARCHITECTURE_SPEC_V1.md §5.1 / D2 钉死到精确 commit，升级需人工评审，这里排除。
+# 不设自定义 labels（仓库未预建，Dependabot 会对缺失 label 报错）；默认 `dependencies` 由 Dependabot 自动创建。
+# 本文件不改任何 workflow 业务逻辑。
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 5
+    versioning-strategy: "lockfile-only"
+    commit-message:
+      prefix: "chore(deps)"
+    ignore:
+      - dependency-name: "qa-agent-vm"
+    groups:
+      cargo-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
