@@ -1,0 +1,42 @@
+# CODEOWNERS（Issue #33 / #31 第 4 组：协作骨架）。
+#
+# 按 crate 目录拆分，对应「1 crate = 1 并发泳道」（见 CONTRIBUTING.md）。GitHub 取最后一条匹配规则，
+# 所以兜底规则放最前，越具体的规则越靠后。团队扩编后把对应泳道的 owner 换成人或 team 即可，
+# 目录划分保持不变。
+
+# 兜底
+*                                   @daugf2527
+
+# ---------------------------------------------------------------- crate 泳道
+# 中立 IR（ProjIR/SemIR/ExecIR 跨 crate 变更须独立先行 PR）
+/crates/plc-ir/                     @daugf2527
+# 唯一格式解析入口 + 导入导出
+/crates/plc-io/                     @daugf2527
+# 画图 / 看图（ViewIR）
+/crates/plc-render/                 @daugf2527
+# 审图
+/crates/plc-lint/                   @daugf2527
+# 仿真
+/crates/plc-sim/                    @daugf2527
+# JS/TS VM（qa-agent-vm 隔离）
+/crates/plc-vm/                     @daugf2527
+# CLI + MCP Server
+/crates/plc-cli/                    @daugf2527
+
+# ---------------------------------------------------------------- 全局共享文件（依赖升级独占泳道）
+/Cargo.toml                         @daugf2527
+/Cargo.lock                         @daugf2527
+/deny.toml                          @daugf2527
+/.cargo/                            @daugf2527
+
+# ---------------------------------------------------------------- 门禁 / 基线 / CI（严禁放宽）
+/scripts/ci/                        @daugf2527
+/.github/                           @daugf2527
+/corpus/                            @daugf2527
+/tests/                             @daugf2527
+
+# ---------------------------------------------------------------- 冻结规范与协作约定
+/docs/                              @daugf2527
+/AGENTS.md                          @daugf2527
+/CONTRIBUTING.md                    @daugf2527
+/LICENSE                            @daugf2527
