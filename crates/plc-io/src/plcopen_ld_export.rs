@@ -7,11 +7,19 @@
 //! two-terminal multigraph that [`crate::plcopen_graph`] lowers back into
 //! `LdNode::Series` / `LdNode::Parallel` without flattening parallel OR
 //! branches into series AND or dropping LD blocks.
+//!
+//! A non-empty [`Rung::comment`] is written as a TC6
+//! `<comment localId=".."><content><xhtml:p>..</xhtml:p></content></comment>`
+//! immediately before the rung's first element; [`crate::plcopen_graph`]
+//! attaches each `<comment>` to the rung of the next power-flow element in
+//! document order. A comment on a rung without any contact, coil or block has
+//! no element to anchor to and is reported as
+//! `PLCOPEN_EXPORT_LD_COMMENT_DROPPED` instead of being dropped silently.
 
 use crate::plcopen_export::Source;
 use crate::xml_out::XmlOut;
 use crate::IoError;
-use plc_ir::{CoilKind, ContactKind, LdNode, Rung};
+use plc_ir::{CoilKind, ContactKind, ConversionWarning, LdNode, Rung};
 
 /// Return `true` when `node` contains at least one contact, coil, or block.
 fn has_wired_elem(node: &LdNode) -> bool {
@@ -23,9 +31,50 @@ fn has_wired_elem(node: &LdNode) -> bool {
     }
 }
 
+/// Non-empty comment text of `rung`, if any.
+fn rung_comment(rung: &Rung) -> Option<&str> {
+    rung.comment.as_deref().filter(|c| !c.trim().is_empty())
+}
+
+/// Record a rung comment that cannot be anchored to any `<LD>` element.
+fn warn_comment_dropped(rung: &Rung, path: &str, warnings: &mut Vec<ConversionWarning>) {
+    if rung_comment(rung).is_some() {
+        warnings.push(ConversionWarning::warn(
+            "PLCOPEN_EXPORT_LD_COMMENT_DROPPED",
+            path,
+            format!(
+                "comment of rung {} has no contact, coil or block to anchor a <comment> to; not written",
+                rung.number
+            ),
+        ));
+    }
+}
+
+/// `<comment localId=".."><content><xhtml:p>text</xhtml:p></content></comment>`.
+fn write_comment(out: &mut XmlOut, text: &str, next_id: &mut usize) -> Result<(), IoError> {
+    let id_s = next_id.to_string();
+    *next_id += 1;
+    out.start("comment", &[("localId", id_s.as_str())])?;
+    out.start("content", &[])?;
+    out.leaf("xhtml:p", &[], text)?;
+    out.end("content")?;
+    out.end("comment")
+}
+
 /// Emit all rungs of an `<LD>` body wired between one left and one right power rail.
-pub(crate) fn write_ld_rungs(out: &mut XmlOut, rungs: &[Rung]) -> Result<(), IoError> {
+///
+/// Rung comments are written as `<comment>` elements; a comment that cannot be
+/// written is reported in `warnings` under `path`.
+pub(crate) fn write_ld_rungs(
+    out: &mut XmlOut,
+    rungs: &[Rung],
+    path: &str,
+    warnings: &mut Vec<ConversionWarning>,
+) -> Result<(), IoError> {
     if !rungs.iter().any(|r| has_wired_elem(&r.root)) {
+        for rung in rungs {
+            warn_comment_dropped(rung, path, warnings);
+        }
         return out.empty("LD", &[]);
     }
 
@@ -43,7 +92,15 @@ pub(crate) fn write_ld_rungs(out: &mut XmlOut, rungs: &[Rung]) -> Result<(), IoE
     }];
     let mut right_sources: Vec<Source> = Vec::new();
     for rung in rungs {
+        if let Some(text) = rung_comment(rung) {
+            if has_wired_elem(&rung.root) {
+                write_comment(out, text, &mut next_id)?;
+            } else {
+                warn_comment_dropped(rung, path, warnings);
+            }
+        }
         let exits = emit_ld_node(out, &rung.root, &left_src, &mut next_id)?;
+
         for src in exits {
             if src.local_id != left_id && !right_sources.contains(&src) {
                 right_sources.push(src);

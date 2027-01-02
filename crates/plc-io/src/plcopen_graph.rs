@@ -8,7 +8,10 @@
 //!   is reduced with the classic series/parallel rules into
 //!   [`LdNode::Series`] / [`LdNode::Parallel`]. Networks that cannot be reduced
 //!   (bridges, feedback cycles) or carry dangling wires are kept, in document
-//!   order, with an explicit [`ConversionWarning`].
+//!   order, with an explicit [`ConversionWarning`]. Each `<comment>` becomes the
+//!   [`Rung::comment`] of the rung holding the next power-flow element in
+//!   document order.
+
 //! * **FBD**: `block` / `inVariable` / `outVariable` / `inOutVariable` become
 //!   [`FbdNode`]s and every resolved connection becomes an [`FbdEdge`];
 //!   `connector` / `continuation` pairs are collapsed into direct edges.
@@ -18,6 +21,8 @@
 //!   transition `condition` become its condition text.
 
 use crate::collect_xml_text;
+use crate::plcopen_ld_comment::{attach_ld_comments, LdComment};
+pub(crate) use crate::union_find::UnionFind;
 use plc_ir::{
     base_tag_name, CoilKind, ContactKind, ConversionWarning, FbdEdge, FbdGraph, FbdNode,
     FbdNodeKind, LdNode, PinBinding, Rung, SfcChart, SfcStep, SfcTransition,
@@ -103,42 +108,6 @@ fn block_inputs(block: Node<'_, '_>) -> Vec<BlockPin> {
         .collect()
 }
 
-/// Path-compressing union-find over dense `usize` slots.
-pub(crate) struct UnionFind {
-    parent: Vec<usize>,
-}
-
-impl UnionFind {
-    pub(crate) fn new(size: usize) -> Self {
-        Self {
-            parent: (0..size).collect(),
-        }
-    }
-
-    pub(crate) fn find(&mut self, x: usize) -> usize {
-        let mut root = x;
-        while self.parent[root] != root {
-            root = self.parent[root];
-        }
-        let mut cur = x;
-        while self.parent[cur] != root {
-            let next = self.parent[cur];
-            self.parent[cur] = root;
-            cur = next;
-        }
-        root
-    }
-
-    pub(crate) fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra != rb {
-            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
-            self.parent[hi] = lo;
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // LD
 // ---------------------------------------------------------------------------
@@ -193,16 +162,22 @@ fn non_empty_attr(el: Node<'_, '_>, name: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Collect LD elements in document order, warning on everything not lowered.
+/// Collect LD elements (and rung comments) in document order, warning on
+/// everything not lowered.
 fn collect_ld_elements(
     ld: Node<'_, '_>,
     path: &str,
     warnings: &mut Vec<ConversionWarning>,
-) -> (Vec<LdElem>, BTreeMap<String, usize>) {
+) -> (Vec<LdElem>, BTreeMap<String, usize>, Vec<LdComment>) {
     let mut elems: Vec<LdElem> = Vec::new();
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut comments: Vec<LdComment> = Vec::new();
     for el in ld.children().filter(|n| n.is_element()) {
         let tag = el.tag_name().name();
+        if tag == "comment" {
+            comments.extend(LdComment::parse(el, elems.len()));
+            continue;
+        }
         if !matches!(
             tag,
             "leftPowerRail"
@@ -297,7 +272,7 @@ fn collect_ld_elements(
         index.insert(id.clone(), elems.len());
         elems.push(LdElem { id, role, inputs });
     }
-    (elems, index)
+    (elems, index, comments)
 }
 
 /// Reduce a TC6 `<LD>` connection graph into structured rungs.
@@ -307,11 +282,13 @@ pub(crate) fn import_ld(
     warnings: &mut Vec<ConversionWarning>,
 ) -> Vec<Rung> {
     let path = format!("pou:{pou_name}");
-    let (elems, index) = collect_ld_elements(ld, &path, warnings);
+    let (elems, index, comments) = collect_ld_elements(ld, &path, warnings);
 
     if !elems.iter().any(|e| matches!(e.role, LdRole::Power(_))) {
+        attach_ld_comments(&mut [], comments, &BTreeMap::new(), &path, warnings);
         return Vec::new();
     }
+
     if elems.iter().all(|e| e.inputs.is_empty()) {
         let vars = elems
             .iter()
@@ -324,6 +301,12 @@ pub(crate) fn import_ld(
                 "LD body carries no connectionPointIn links; elements kept in document order as one series rung ({vars} unwired variable element(s) dropped)"
             ),
         ));
+        let rung_of: BTreeMap<usize, usize> = elems
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.role, LdRole::Power(_)))
+            .map(|(x, _)| (x, 0))
+            .collect();
         let items = elems
             .into_iter()
             .filter_map(|e| match e.role {
@@ -331,12 +314,14 @@ pub(crate) fn import_ld(
                 _ => None,
             })
             .collect();
-        return vec![Rung {
+        let mut rungs = vec![Rung {
             number: 0,
             comment: None,
             root: LdNode::Series { items },
             raw_text: None,
         }];
+        attach_ld_comments(&mut rungs, comments, &rung_of, &path, warnings);
+        return rungs;
     }
 
     // Slots: [0, n) = output net of element i, [n, 2n) = input net of element i,
@@ -483,8 +468,13 @@ pub(crate) fn import_ld(
     }
     let mut groups: Vec<Vec<LdEdge>> = groups.into_values().collect();
     groups.sort_by_key(|g| g.iter().map(|e| e.order).min().unwrap_or(usize::MAX));
+    let rung_of: BTreeMap<usize, usize> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(number, group)| group.iter().map(move |e| (e.order, number)))
+        .collect();
 
-    groups
+    let mut rungs: Vec<Rung> = groups
         .into_iter()
         .enumerate()
         .map(|(number, group)| Rung {
@@ -500,7 +490,9 @@ pub(crate) fn import_ld(
             ),
             raw_text: None,
         })
-        .collect()
+        .collect();
+    attach_ld_comments(&mut rungs, comments, &rung_of, &path, warnings);
+    rungs
 }
 
 fn join_parallel(a: LdNode, b: LdNode) -> LdNode {
