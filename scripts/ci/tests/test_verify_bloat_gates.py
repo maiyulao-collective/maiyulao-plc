@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -130,6 +131,102 @@ class RatchetTests(unittest.TestCase):
         self.assertEqual(data["largest_production_files"][0]["prod_lines"], 5)
 
 
+class ShardedBaselineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.global_path = self.tmp / "bloat_baseline.json"
+        self.shards = self.tmp / "bloat_baseline"
+        self.shards.mkdir()
+        self.put_global({"schema_version": 1, "limits": LIMITS, "jscpd": {"max_clones": 4, "max_percentage": 0.3},
+                         "machete": {"version": "0.10.1"}})
+
+    def put_global(self, data: dict) -> None:
+        self.global_path.write_text(json.dumps(data), encoding="utf-8")
+
+    def shard(self, crate: str, **kw: object) -> None:
+        (self.shards / f"{crate}.json").write_text(json.dumps({"schema_version": 1, "crate": crate, **kw}),
+                                                   encoding="utf-8")
+
+    def load(self) -> dict:
+        return vbg.load_baseline(self.global_path)
+
+    def test_aggregates_shards_into_flat_shape(self) -> None:
+        self.shard("plc-a", g9_frozen_prod_lines={"crates/plc-a/src/big.rs": 1300},
+                   g12_frozen_inline_test_lines={"crates/plc-a/src/big.rs": 450}, machete_known_unused=["thiserror"])
+        self.shard("plc-b", g12_frozen_inline_test_lines={"crates/plc-b/src/lib.rs": 401})
+        self.shard("plc-c")  # an empty shard is allowed
+        base = self.load()
+        self.assertEqual(base["g9_frozen_prod_lines"], {"crates/plc-a/src/big.rs": 1300})
+        self.assertEqual(base["g12_frozen_inline_test_lines"],
+                         {"crates/plc-a/src/big.rs": 450, "crates/plc-b/src/lib.rs": 401})
+        self.assertEqual(base["machete"], {"version": "0.10.1", "known_unused": {"plc-a": ["thiserror"]}})
+        self.assertEqual(base["crate_shards"], ["plc-a", "plc-b", "plc-c"])
+        self.assertEqual(base["limits"], LIMITS)
+
+    def test_aggregated_baseline_drives_the_gates(self) -> None:
+        big = "crates/plc-a/src/big.rs"
+        self.shard("plc-a", g9_frozen_prod_lines={big: 1300})
+        root = self.tmp / "repo"
+        for rel, text in {"crates/plc-a/Cargo.toml": "", big: vbg._rs(1300),
+                          "docs/CRATE_CONTRACTS.md": "## plc-a\n" + CARD + "\n"}.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+        self.assertEqual(vbg.run_tree(root, self.load(), True, quiet=True), 0)
+        (root / big).write_text(vbg._rs(1301), encoding="utf-8")
+        self.assertEqual(vbg.run_tree(root, self.load(), False, quiet=True), 1)
+        (root / big).write_text(vbg._rs(1299), encoding="utf-8")
+        findings = vbg.gate_g9(vbg.measure_tree(root), self.load())
+        self.assertEqual([f.kind for f in findings], ["stale"])
+        self.assertIn("scripts/ci/bloat_baseline/plc-a.json", findings[0].detail)
+
+    def test_rejects_broken_shards(self) -> None:
+        bad = {
+            "cross-crate path": dict(g9_frozen_prod_lines={"crates/plc-b/src/x.rs": 1300}),
+            "path outside crates": dict(g12_frozen_inline_test_lines={"scripts/x.rs": 500}),
+            "non-integer value": dict(g9_frozen_prod_lines={"crates/plc-a/src/x.rs": "1300"}),
+            "bool value": dict(g9_frozen_prod_lines={"crates/plc-a/src/x.rs": True}),
+            "map not object": dict(g9_frozen_prod_lines=[]),
+            "unknown key": dict(jscpd={}),
+            "machete not list": dict(machete_known_unused="thiserror"),
+            "machete duplicate": dict(machete_known_unused=["a", "a"]),
+        }
+        for name, kw in bad.items():
+            with self.subTest(name=name):
+                self.shard("plc-a", **kw)
+                with self.assertRaises(vbg.BaselineError):
+                    self.load()
+
+    def test_rejects_crate_name_mismatch_and_schema(self) -> None:
+        (self.shards / "plc-a.json").write_text(json.dumps({"schema_version": 1, "crate": "plc-b"}), encoding="utf-8")
+        with self.assertRaises(vbg.BaselineError):
+            self.load()
+        (self.shards / "plc-a.json").write_text(json.dumps({"schema_version": 2, "crate": "plc-a"}), encoding="utf-8")
+        with self.assertRaises(vbg.BaselineError):
+            self.load()
+        (self.shards / "plc-a.json").write_text("{not json", encoding="utf-8")
+        with self.assertRaises(vbg.BaselineError):
+            self.load()
+
+    def test_rejects_per_crate_keys_in_global(self) -> None:
+        for extra in ({"g9_frozen_prod_lines": {}}, {"g12_frozen_inline_test_lines": {}},
+                      {"machete": {"version": "x", "known_unused": {}}}):
+            with self.subTest(extra=extra):
+                self.put_global({"schema_version": 1, "limits": LIMITS, **extra})
+                with self.assertRaises(vbg.BaselineError):
+                    self.load()
+
+    def test_missing_shard_dir_is_error(self) -> None:
+        shutil.rmtree(self.shards)
+        with self.assertRaises(vbg.BaselineError):
+            self.load()
+
+    def test_cli_reports_broken_baseline_with_exit_2(self) -> None:
+        self.shard("plc-a", g9_frozen_prod_lines={"crates/plc-b/src/x.rs": 1})
+        with mock.patch.object(vbg, "BASELINE_PATH", self.global_path):
+            self.assertEqual(quiet(vbg.main, []), 2)
+
+
 class ToolReportTests(unittest.TestCase):
     def test_jscpd(self) -> None:
         base = {"jscpd": {"max_clones": 4, "max_percentage": 0.30}}
@@ -184,6 +281,17 @@ class RealRepoTests(unittest.TestCase):
         self.assertEqual(base["limits"], LIMITS)
         self.assertLessEqual(base["jscpd"]["max_clones"], 4)
         self.assertLessEqual(base["jscpd"]["max_percentage"], 0.30)
+
+    def test_baseline_is_sharded_per_crate(self) -> None:
+        base = vbg.load_baseline()
+        self.assertTrue(vbg.SHARDS_DIR.is_dir())
+        self.assertEqual(vbg.SHARDS_DIR, vbg.BASELINE_PATH.with_suffix(""))
+        self.assertLessEqual(set(base["crate_shards"]), set(vbg.crate_names(REAL_ROOT)))
+        raw = json.loads(vbg.BASELINE_PATH.read_text(encoding="utf-8"))
+        for key in vbg.SHARD_MAPS:
+            self.assertNotIn(key, raw)
+        self.assertNotIn("known_unused", raw["machete"])
+        self.assertEqual(base["machete"]["known_unused"], {"plc-lint": ["thiserror"]})
 
     def test_every_crate_has_a_card(self) -> None:
         cards = vbg.contract_cards((REAL_ROOT / "docs" / "CRATE_CONTRACTS.md").read_text(encoding="utf-8"))

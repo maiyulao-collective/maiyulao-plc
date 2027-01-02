@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "crate": "plc-render",
+  "g9_frozen_prod_lines": {
+    "crates/plc-render/src/lib.rs": 2187
+  },
+  "g12_frozen_inline_test_lines": {
+    "crates/plc-render/src/lib.rs": 551,
+    "crates/plc-render/src/view.rs": 555
+  },
+  "machete_known_unused": []
+}

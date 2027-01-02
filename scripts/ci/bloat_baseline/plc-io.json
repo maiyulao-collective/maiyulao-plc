@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "crate": "plc-io",
+  "g9_frozen_prod_lines": {
+    "crates/plc-io/src/plcopen_graph.rs": 1381,
+    "crates/plc-io/src/simaticml.rs": 1499
+  },
+  "g12_frozen_inline_test_lines": {
+    "crates/plc-io/src/lib.rs": 624,
+    "crates/plc-io/src/load.rs": 516,
+    "crates/plc-io/src/simaticml.rs": 544
+  },
+  "machete_known_unused": []
+}

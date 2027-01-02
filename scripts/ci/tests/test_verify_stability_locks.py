@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -82,8 +83,8 @@ class RealRepositoryTests(unittest.TestCase):
         self.assertEqual(snap.mcp_tools, EXPECTED_TOOLS)
 
     def test_committed_baseline_matches_sources(self) -> None:
-        data = json.loads(vsl.DEFAULT_BASELINE.read_text(encoding="utf-8"))
-        base = vsl.snapshot_from_json(data)
+        self.assertTrue(vsl.DEFAULT_BASELINE.is_dir(), "baseline is sharded per module")
+        base = vsl.read_baseline(vsl.DEFAULT_BASELINE)
         cur = vsl.snapshot_from_sources(REAL_ROOT)
         violations, additions = vsl.compare(base, cur)
         self.assertEqual(violations, [])
@@ -92,6 +93,122 @@ class RealRepositoryTests(unittest.TestCase):
     def test_self_test_passes(self) -> None:
         with mock.patch("sys.stdout", new=io.StringIO()):
             self.assertEqual(vsl.self_test(), 0)
+
+    def test_committed_shards_are_one_per_module(self) -> None:
+        names = sorted(p.name for p in vsl.DEFAULT_BASELINE.glob("*.json"))
+        self.assertEqual(names, sorted(f"{k}.json" for k, _ in vsl.BASELINE_MODULES))
+        for key, source in vsl.BASELINE_MODULES:
+            data = json.loads((vsl.DEFAULT_BASELINE / f"{key}.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["source"], source.as_posix())
+            self.assertEqual(sorted(data), sorted(["schema_version", "source", key]))
+        self.assertFalse((vsl.DEFAULT_BASELINE.parent / "stability_baseline.json").exists(),
+                         "the pre-split single-file baseline must not linger beside the shards")
+
+    def test_readme_lists_every_mcp_tool(self) -> None:
+        readme = (REAL_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertEqual(vsl.check_readme_tools(readme, vsl.snapshot_from_sources(REAL_ROOT).mcp_tools), [])
+        self.assertIn(f"## MCP 工具（{len(EXPECTED_TOOLS)} 个）", readme)
+
+    def test_default_run_checks_readme(self) -> None:
+        # run_check binds sys.stdout at import time, so the CLI output is not captured here;
+        # assert the README check itself is wired into the default run instead.
+        with mock.patch.object(vsl, "check_readme_tools", wraps=vsl.check_readme_tools) as spy:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(vsl.main([]), 0)
+                self.assertEqual(vsl.main(["--no-readme"]), 0)
+        spy.assert_called_once()
+        self.assertEqual(spy.call_args.args[1], EXPECTED_TOOLS)
+
+
+class ReadmeCheckTests(unittest.TestCase):
+    TOOLS = ["plc_inspect", "plc_eval"]
+
+    def problems(self, text: str):
+        return vsl.check_readme_tools(text, self.TOOLS)
+
+    def test_in_sync(self) -> None:
+        text = "# x\n\n## MCP 工具（2 个）\n\n`plc_inspect`、`plc_eval`——说明。\n\n`plc_eval` 需 `js-vm`。\n\n## 下一节\n`other`\n"
+        self.assertEqual(self.problems(text), [])
+
+    def test_ascii_parens_accepted(self) -> None:
+        self.assertEqual(self.problems("## MCP 工具 (2 个)\n`plc_inspect` `plc_eval`\n"), [])
+
+    def test_count_drift(self) -> None:
+        out = self.problems("## MCP 工具（8 个）\n\n`plc_inspect`、`plc_eval`\n")
+        self.assertEqual(out, ["README.md says 8 MCP tools but crates/plc-cli/src/mcp.rs exposes 2"])
+
+    def test_missing_extra_and_duplicate_tools(self) -> None:
+        out = self.problems("## MCP 工具（2 个）\n\n`plc_inspect`、`plc_inspect`、`plc_gone`\n")
+        self.assertTrue(any("more than once" in p for p in out), out)
+        self.assertTrue(any("does not list MCP tool(s) ['plc_eval']" in p for p in out), out)
+        self.assertTrue(any("unknown MCP tool(s) ['plc_gone']" in p for p in out), out)
+
+    def test_only_first_paragraph_counts(self) -> None:
+        out = self.problems("## MCP 工具（2 个）\n\n`plc_inspect`\n\n`plc_eval` 在第二段不算。\n")
+        self.assertTrue(any("does not list MCP tool(s) ['plc_eval']" in p for p in out), out)
+
+    def test_missing_section(self) -> None:
+        self.assertEqual(len(self.problems("# README\n")), 1)
+
+
+class ShardedBaselineTests(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.shards = self.root / "stability_baseline"
+        self.shards.mkdir()
+        vsl.write_baseline(self.shards, vsl.read_baseline(self.baseline))
+        self.write(self.base_codes, self.base_tools)
+
+    def run_dir(self, update=False, readme=None):
+        buf = io.StringIO()
+        code = vsl.run_check(self.root, self.shards, strict_additions=False, update=update, out=buf,
+                             readme_path=readme)
+        return code, buf.getvalue()
+
+    def test_round_trip_and_layout(self) -> None:
+        self.assertEqual(sorted(p.name for p in self.shards.iterdir()), ["error_codes.json", "mcp_tools.json"])
+        self.assertEqual(vsl.read_baseline(self.shards).to_json(), vsl.read_baseline(self.baseline).to_json())
+        self.assertEqual(self.run_dir()[0], 0)
+
+    def test_update_appends_only_to_touched_shard(self) -> None:
+        before_codes = (self.shards / "error_codes.json").read_text(encoding="utf-8")
+        self.write(self.base_codes, self.base_tools + ["plc_new"])
+        self.assertEqual(self.run_dir(update=True)[0], 0)
+        self.assertEqual((self.shards / "error_codes.json").read_text(encoding="utf-8"), before_codes)
+        tools = json.loads((self.shards / "mcp_tools.json").read_text(encoding="utf-8"))["mcp_tools"]
+        self.assertEqual(tools, self.base_tools + ["plc_new"])
+
+    def test_missing_shard_is_error(self) -> None:
+        (self.shards / "error_codes.json").unlink()
+        code, out = self.run_dir()
+        self.assertEqual(code, 2)
+        self.assertIn("error_codes.json", out)
+
+    def test_unknown_shard_is_error(self) -> None:
+        (self.shards / "extra.json").write_text("{}", encoding="utf-8")
+        code, out = self.run_dir()
+        self.assertEqual(code, 2)
+        self.assertIn("unexpected baseline shard", out)
+
+    def test_wrong_source_or_key_is_error(self) -> None:
+        path = self.shards / "mcp_tools.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**data, "source": "crates/x.rs"}), encoding="utf-8")
+        self.assertEqual(self.run_dir()[0], 2)
+        path.write_text(json.dumps({**data, "error_codes": []}), encoding="utf-8")
+        self.assertEqual(self.run_dir()[0], 2)
+
+    def test_readme_drift_is_violation(self) -> None:
+        readme = self.root / "README.md"
+        readme.write_text("## MCP 工具（1 个）\n\n`plc_inspect`\n", encoding="utf-8")
+        code, out = self.run_dir(readme=readme)
+        self.assertEqual(code, 1)
+        self.assertIn("VIOLATION: README.md says 1 MCP tools", out)
+        readme.write_text("## MCP 工具（2 个）\n\n`plc_inspect`、`plc_eval`\n", encoding="utf-8")
+        self.assertEqual(self.run_dir(readme=readme)[0], 0)
+
+    def test_missing_readme_is_error(self) -> None:
+        self.assertEqual(self.run_dir(readme=self.root / "README.md")[0], 2)
 
 
 class AppendOnlyTests(Base):

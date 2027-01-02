@@ -2,7 +2,9 @@
 
 > 每个 crate 一张卡：**单一职责 · 公开入口 · 不变量 · 禁止依赖 · 已知坑**。依据：`docs/ARCHITECTURE_SPEC_V1.md`（依赖矩阵 / 五条不变量 / 八条红线 G1–G8）+ HEAD `0d4383e` 实际源码。
 > 机械校验：`python3 scripts/ci/verify_bloat_gates.py`（G11）要求 `crates/` 下**每个** crate 在本文有 `## <crate>` 卡且五个字段齐全；新增 crate 必须同一个 PR 补卡。卡里写的是「现在真实如此」，不是愿景——改了入口/不变量就同步改卡。
-> 体积棘轮（G9/G12，见 `scripts/ci/bloat_baseline.json`）：新生产文件 ≤ 1200 行（不含内联 `#[cfg(test)]`）、新内联测试 ≤ 400 行；已冻结文件只减不增。
+> 体积棘轮（G9/G12）：新生产文件 ≤ 1200 行（不含内联 `#[cfg(test)]`）、新内联测试 ≤ 400 行；已冻结文件只减不增。
+> 基线分片（避免并行 PR 撞同一个热点文件）：`scripts/ci/bloat_baseline.json` 只放全仓值（`limits` / `jscpd` / `cargo-machete` 版本）；每个 crate 的 G9/G12 冻结文件与 `machete_known_unused` 放 `scripts/ci/bloat_baseline/<crate>.json`，条目路径必须在 `crates/<crate>/` 下（跨 crate 条目由 `verify_bloat_gates.py` 拒绝）。缩文件时只改本 crate 分片。稳定性锁基线按源模块拆为 `scripts/ci/stability_baseline/error_codes.json`（`crates/plc-ir/src/errors.rs`）与 `scripts/ci/stability_baseline/mcp_tools.json`（`crates/plc-cli/src/mcp.rs`）；`verify_stability_locks.py` 同时校验 `README.md` 的「MCP 工具（N 个）」数量与名单。
+> 不可拆全局文件（`Cargo.lock`、根 `Cargo.toml` 的 `[workspace.dependencies]`、`deny.toml`、`.github/workflows/**`）走「依赖升级独占泳道」：单独开 PR、同一时间只有一个在飞；业务 PR 禁止顺手 bump 依赖或重生成 `Cargo.lock`，确需新依赖请先在 Issue 说明并由独占泳道 PR 落地。
 
 依赖方向（只允许向下）：
 
@@ -44,7 +46,7 @@ plc-cli ──> plc-vm ──> { plc-io, plc-render, plc-lint, plc-sim } ──>
 - **公开入口**：`lint_semir`（主入口）、`export_ld_smtlib_from_semir(_with)`、`diff_projects`、`NamingProfile`、`LintReport` / `LintFinding` / `DiffReport`；legacy：`lint_project(_with_profile)`、`export_ld_smtlib_skeleton(_with)`。
 - **不变量**：IEC 61131-3 标识符大小写不敏感比较（统一走 `plc_ir::ident::fold`）；SMT-LIB2 / 报告顺序确定（G8：`smt.rs` 禁无序容器）；`PLC019` 原样报告 `SemIR` 结构标记，不替上游“修”数据。
 - **禁止依赖**：`plc-io` / `plc-render` / `plc-sim`（G1）；XML 解析库（G2）；公开 API 不得出现 `ProjIR`（G7）。
-- **已知坑**：`diff_projects` 仍吃 legacy `Project`（CLI 经 `ProjIR::to_project` 桥接）；`lib.rs` 生产 1286 行（G9 冻结）且内联测试 1266 行（G12 冻结，全仓最大），规则请拆到独立模块、测试放 `*_tests.rs`；`Cargo.toml` 声明了 `thiserror` 但源码零引用——`cargo machete` 会报，已记入 `bloat_baseline.json` 的 `machete.known_unused`，删依赖时同步删该条。
+- **已知坑**：`diff_projects` 仍吃 legacy `Project`（CLI 经 `ProjIR::to_project` 桥接）；`lib.rs` 生产 1286 行（G9 冻结）且内联测试 1266 行（G12 冻结，全仓最大），规则请拆到独立模块、测试放 `*_tests.rs`；`Cargo.toml` 声明了 `thiserror` 但源码零引用——`cargo machete` 会报，已记入 `scripts/ci/bloat_baseline/plc-lint.json` 的 `machete_known_unused`，删依赖时同步删该条。
 
 ## plc-sim
 
@@ -65,7 +67,7 @@ plc-cli ──> plc-vm ──> { plc-io, plc-render, plc-lint, plc-sim } ──>
 ## plc-cli
 
 - **单一职责**：`maiyulao-plc` 无头 CLI + `rmcp` stdio MCP Server：参数解析、装配管线、退出码与结构化输出；不承载业务算法。
-- **公开入口**：二进制 `maiyulao-plc`（子命令 `inspect` / `convert` / `render` / `lint` / `diff` / `sim-probe` / `export-st` / `export-smt` / `verify-ironplc` / `sim-run` / `decompile` / `eval` / `sdk-dts` / `sdk-help` / `mcp`）、`PlcMcpServer`（MCP 工具集受 `scripts/ci/stability_baseline.json` 只增不减锁定）、`engine::{Engine, load_project_view, summarize, render_to_dir, …}`、`vm::{decompile_file, eval_source}`。
+- **公开入口**：二进制 `maiyulao-plc`（子命令 `inspect` / `convert` / `render` / `lint` / `diff` / `sim-probe` / `export-st` / `export-smt` / `verify-ironplc` / `sim-run` / `decompile` / `eval` / `sdk-dts` / `sdk-help` / `mcp`）、`PlcMcpServer`（MCP 工具集受 `scripts/ci/stability_baseline/mcp_tools.json` 只增不减锁定，`README.md` 工具数同步校验）、`engine::{Engine, load_project_view, summarize, render_to_dir, …}`、`vm::{decompile_file, eval_source}`。
 - **不变量**：每个请求一个显式 `FuelBudget`；管线固定为 `load_project_ir` / `SemIrCache` → 冻结 `SemIR` → `lint_semir` / `render_semir_*` / `run_semir_scenario` / `export_ld_smtlib_from_semir`；退出码 `0` ok / `1` 门禁或断言失败 / `2` 参数·解析·`LOSSY_REFUSED`·`BUDGET_EXCEEDED`·工具不可用；stdio MCP 下 `stdout` 只许 JSON-RPC，日志一律走 `stderr`；新增 `PlcErrorCode` / MCP 工具必须同步稳定性锁基线。
 - **禁止依赖**：被任何其他 crate 依赖（它是最顶层）；XML 解析库（G2）；`qa_agent_vm` / `swc`（G3）。
 - **已知坑**：结构化日志 / `trace.step` / `doctor --replay` 由进行中的 OBS-1 落地（`crates/plc-cli/**`），本卡不预写其接口，落地后补；`main.rs` 内联测试 602 行已被 G12 冻结，新测试放 `tests/e2e.rs`；`diff` 仍经 legacy `Project` 桥接到 `plc_lint::diff_projects`。

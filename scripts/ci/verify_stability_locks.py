@@ -3,12 +3,20 @@
 
 docs/OBSERVABILITY_AND_CI_SPEC_V1.md §3.1 / AGENTS.md rule #8.
 
-Two public contracts are frozen in ``scripts/ci/stability_baseline.json``:
+Two public contracts are frozen in ``scripts/ci/stability_baseline/``, one shard per
+source module so a PR touching one contract never edits the other's baseline:
 
-* ``PlcErrorCode::ALL`` (``crates/plc-ir/src/errors.rs``): every variant, its wire name
-  (``as_str()``) and its ``cli_exit_code()``.
-* The MCP tool names exposed through ``#[tool(name = "...")]`` in
+* ``error_codes.json`` — ``PlcErrorCode::ALL`` (``crates/plc-ir/src/errors.rs``): every
+  variant, its wire name (``as_str()``) and its ``cli_exit_code()``.
+* ``mcp_tools.json`` — the MCP tool names exposed through ``#[tool(name = "...")]`` in
   ``crates/plc-cli/src/mcp.rs``.
+
+Each shard is ``{"schema_version": 1, "source": "<module path>", "<key>": [...]}``; a
+missing, unknown or mismatched shard is an error (exit 2), never a silent pass.
+``--baseline`` also accepts a single combined JSON file (the pre-split layout).
+
+Static doc check: the ``## MCP 工具（N 个）`` section of ``README.md`` must state the real
+tool count and list exactly the tools parsed from ``mcp.rs`` (drift is a violation).
 
 Rules (append-only):
 
@@ -30,6 +38,7 @@ Usage:
   python3 scripts/ci/verify_stability_locks.py --self-test
   python3 scripts/ci/verify_stability_locks.py --print-current    # snapshot of the sources
   python3 scripts/ci/verify_stability_locks.py --update-baseline  # append new entries only
+  python3 scripts/ci/verify_stability_locks.py --no-readme        # skip the README check
 """
 
 from __future__ import annotations
@@ -47,8 +56,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 ROOT = Path(__file__).resolve().parents[2]
 ERRORS_RS = Path("crates/plc-ir/src/errors.rs")
 MCP_RS = Path("crates/plc-cli/src/mcp.rs")
-DEFAULT_BASELINE = Path(__file__).resolve().with_name("stability_baseline.json")
+README_MD = Path("README.md")
+DEFAULT_BASELINE = Path(__file__).resolve().with_name("stability_baseline")  # directory of module shards
 SCHEMA_VERSION = 1
+# (shard key == file stem, source module it freezes)
+BASELINE_MODULES: Tuple[Tuple[str, Path], ...] = (("error_codes", ERRORS_RS), ("mcp_tools", MCP_RS))
 
 
 class LockError(Exception):
@@ -264,6 +276,76 @@ def snapshot_from_json(data: Dict[str, object]) -> Snapshot:
     return Snapshot(codes, tools)
 
 
+def read_baseline(path: Path) -> Snapshot:
+    """Load the baseline: a directory of per-module shards, or one combined JSON file."""
+    if not path.is_dir():
+        try:
+            return snapshot_from_json(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError) as e:
+            raise LockError(f"cannot load baseline {path}: {e}") from e
+    expected = {f"{key}.json" for key, _ in BASELINE_MODULES}
+    extra = sorted(p.name for p in path.glob("*.json") if p.name not in expected)
+    if extra:
+        raise LockError(f"unexpected baseline shard(s) in {path}: {extra} (known: {sorted(expected)})")
+    merged: Dict[str, object] = {"schema_version": SCHEMA_VERSION}
+    for key, source in BASELINE_MODULES:
+        shard = path / f"{key}.json"
+        try:
+            data = json.loads(shard.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise LockError(f"cannot load baseline shard {shard}: {e}") from e
+        if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+            raise LockError(f"{shard}: unsupported baseline schema_version {data.get('schema_version') if isinstance(data, dict) else data!r}")
+        if data.get("source") != source.as_posix():
+            raise LockError(f"{shard}: `source` must be {source.as_posix()!r}, got {data.get('source')!r}")
+        unknown = sorted(set(data) - {"schema_version", "source", "_doc", key})
+        if unknown or key not in data:
+            raise LockError(f"{shard}: must carry exactly `{key}` (unknown={unknown})")
+        merged[key] = data[key]
+    return snapshot_from_json(merged)
+
+
+def write_baseline(path: Path, snapshot: Snapshot) -> None:
+    """Write the baseline back in the layout it was read from."""
+    if not path.is_dir():
+        path.write_text(dump(snapshot), encoding="utf-8")
+        return
+    full = snapshot.to_json()
+    for key, source in BASELINE_MODULES:
+        shard = {"schema_version": SCHEMA_VERSION, "source": source.as_posix(), key: full[key]}
+        (path / f"{key}.json").write_text(json.dumps(shard, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+README_TOOLS_RE = re.compile(r"(?m)^##\s*MCP\s*工具\s*[（(]\s*(\d+)\s*个\s*[）)]\s*$")
+
+
+def check_readme_tools(readme_src: str, tools: Sequence[str]) -> List[str]:
+    """README.md `## MCP 工具（N 个）`: N and the tools listed in the first paragraph of the
+    section must match the tools parsed from mcp.rs exactly (set + count, no duplicates)."""
+    m = README_TOOLS_RE.search(readme_src)
+    if not m:
+        return ["README.md has no `## MCP 工具（N 个）` section listing the MCP tools"]
+    rest = readme_src[m.end():]
+    nxt = re.search(r"(?m)^#{1,2}\s", rest)
+    section = rest[: nxt.start()] if nxt else rest
+    para = next((p for p in re.split(r"\n\s*\n", section) if p.strip()), "")
+    listed = re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", para)
+    problems: List[str] = []
+    stated = int(m.group(1))
+    if stated != len(tools):
+        problems.append(f"README.md says {stated} MCP tools but {MCP_RS.as_posix()} exposes {len(tools)}")
+    dups = sorted({t for t in listed if listed.count(t) > 1})
+    if dups:
+        problems.append(f"README.md lists MCP tool(s) more than once: {dups}")
+    missing = [t for t in tools if t not in listed]
+    if missing:
+        problems.append(f"README.md does not list MCP tool(s) {missing}")
+    extra = [t for t in dict.fromkeys(listed) if t not in tools]
+    if extra:
+        problems.append(f"README.md lists unknown MCP tool(s) {extra}")
+    return problems
+
+
 # --------------------------------------------------------------------------- comparison
 
 
@@ -313,20 +395,30 @@ def dump(snapshot: Snapshot) -> str:
     return json.dumps(snapshot.to_json(), indent=2, ensure_ascii=False) + "\n"
 
 
-def run_check(root: Path, baseline_path: Path, strict_additions: bool, update: bool, out=sys.stdout) -> int:
+def run_check(
+    root: Path,
+    baseline_path: Path,
+    strict_additions: bool,
+    update: bool,
+    out=sys.stdout,
+    readme_path: Optional[Path] = None,
+) -> int:
     try:
         current = snapshot_from_sources(root)
-        baseline = snapshot_from_json(json.loads(baseline_path.read_text(encoding="utf-8")))
+        baseline = read_baseline(baseline_path)
+        readme_src = readme_path.read_text(encoding="utf-8") if readme_path is not None else None
     except (LockError, OSError, json.JSONDecodeError) as e:
         print(f"stability locks: ERROR: {e}", file=out)
         return 2
     violations, additions = compare(baseline, current)
+    if readme_src is not None:
+        violations += check_readme_tools(readme_src, current.mcp_tools)
     gha = os.environ.get("GITHUB_ACTIONS") == "true"
     for v in violations:
         print(f"::error::stability lock violated: {v}" if gha else f"VIOLATION: {v}", file=out)
     if update and not violations:
         if additions:
-            baseline_path.write_text(dump(merged_baseline(baseline, current)), encoding="utf-8")
+            write_baseline(baseline_path, merged_baseline(baseline, current))
             print(f"baseline updated (+{len(additions)} append-only entries): {baseline_path}", file=out)
         additions = []
     for a in additions:
@@ -447,6 +539,23 @@ def self_test() -> int:
                 failures.append(f"update: baseline not appended in order: {data}")
             if run_check(root, baseline_path, strict_additions=True, update=False, out=_Buf()) != 0:
                 failures.append("update: strict check should pass after update")
+            # README drift is a violation; an in-sync README passes
+            (root / ERRORS_RS).write_text(_fixture_errors(base_codes), encoding="utf-8")
+            (root / MCP_RS).write_text(_fixture_mcp(base_tools), encoding="utf-8")
+            readme = root / README_MD
+            sharded = root / "sharded"
+            sharded.mkdir()
+            write_baseline(sharded, Snapshot([ErrorCode(*c) for c in base_codes], list(base_tools)))
+            readme.write_text("## MCP 工具（2 个）\n\n`plc_inspect`、`plc_lint`\n", encoding="utf-8")
+            if run_check(root, sharded, False, False, out=_Buf(), readme_path=readme) != 0:
+                failures.append("readme in sync + sharded baseline: expected success")
+            readme.write_text("## MCP 工具（1 个）\n\n`plc_inspect`\n", encoding="utf-8")
+            buf = _Buf()
+            if run_check(root, sharded, False, False, out=buf, readme_path=readme) != 1 or "README.md says 1" not in buf.text:
+                failures.append(f"readme drift: expected violation\n{buf.text}")
+            (sharded / "mcp_tools.json").unlink()
+            if run_check(root, sharded, False, False, out=_Buf()) != 2:
+                failures.append("missing baseline shard: expected exit 2")
             # inconsistent ALL is a parse error (exit 2)
             bad = _fixture_errors(base_codes).replace("        Self::IoError,\n", "", 1)
             (root / ERRORS_RS).write_text(bad, encoding="utf-8")
@@ -460,11 +569,14 @@ def self_test() -> int:
         real = snapshot_from_sources(ROOT)
         if len(real.error_codes) < 11 or len(real.mcp_tools) < 10:
             failures.append(f"real sources parsed to {len(real.error_codes)} codes / {len(real.mcp_tools)} tools")
+        failures.extend(check_readme_tools((ROOT / README_MD).read_text(encoding="utf-8"), real.mcp_tools))
+    except OSError as e:
+        failures.append(f"real README: {e}")
     except LockError as e:
         failures.append(f"real sources: {e}")
     for f in failures:
         print(f"FAIL {f}")
-    print(f"self-test: {'FAILED' if failures else 'OK'} ({len(cases) + 4} cases)")
+    print(f"self-test: {'FAILED' if failures else 'OK'} ({len(cases) + 8} cases)")
     return 1 if failures else 0
 
 
@@ -486,8 +598,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--print-current", action="store_true", help="print the snapshot parsed from the sources")
     ap.add_argument("--update-baseline", action="store_true", help="append new codes/tools (never removes)")
     ap.add_argument("--strict-additions", action="store_true", help="unrecorded additions fail too")
+    ap.add_argument("--no-readme", action="store_true", help=f"skip the {README_MD} MCP tool-count check")
     ap.add_argument("--root", type=Path, default=ROOT)
-    ap.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
+    ap.add_argument(
+        "--baseline", type=Path, default=DEFAULT_BASELINE,
+        help="baseline directory (one shard per module) or a single combined JSON file",
+    )
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
@@ -498,7 +614,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"stability locks: ERROR: {e}", file=sys.stderr)
             return 2
         return 0
-    return run_check(args.root, args.baseline, args.strict_additions, args.update_baseline)
+    readme = None if args.no_readme else args.root / README_MD
+    return run_check(args.root, args.baseline, args.strict_additions, args.update_baseline, readme_path=readme)
 
 
 if __name__ == "__main__":
