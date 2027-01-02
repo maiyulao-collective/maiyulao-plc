@@ -2,9 +2,12 @@
 //! fallback POU must keep the kind the source declares (first code keyword
 //! after leading comments / pragmas) instead of defaulting to `Program`.
 //! Only an unrecognisable head may default, and it must say so.
+//!
+//! Issue #42: a multi-POU unit must keep every POU it declares (in source
+//! order), not collapse into its first header and lose a later `PROGRAM`.
 
 use plc_io::{import_structured_text, parse_project};
-use plc_ir::{PouKind, Project, SourceFormat};
+use plc_ir::{PouBody, PouKind, Project, SourceFormat};
 
 /// A token no IEC 61131-3 parser accepts, so every case below takes the fallback.
 const BROKEN: &str = "x := @@@ ;";
@@ -21,6 +24,12 @@ fn only_pou(p: &Project) -> (PouKind, &str) {
     assert_eq!(p.pous.len(), 1, "fallback yields exactly one POU");
     (p.pous[0].kind, p.pous[0].name.as_str())
 }
+
+fn kinds(p: &Project) -> Vec<(PouKind, &str)> {
+    p.pous.iter().map(|x| (x.kind, x.name.as_str())).collect()
+}
+
+const MAIN: (PouKind, &str) = (PouKind::Program, "Main");
 
 fn assert_fallback_kind(src: &str, kind: PouKind, name: &str) {
     let p = import(src);
@@ -137,7 +146,68 @@ fn leading_pragma_on_valid_unit_is_not_a_silent_program() {
 fn code_after_a_mid_unit_pragma_is_not_silently_dropped() {
     let src =
         "FUNCTION_BLOCK FB_A\nEND_FUNCTION_BLOCK\n{attribute 'x'}\nPROGRAM Main\nEND_PROGRAM\n";
-    assert_fallback_kind(src, PouKind::FunctionBlock, "FB_A");
+    let p = import(src);
+    assert!(has_warning(&p, "ST_PARSE_WARNING"));
+    assert!(!has_warning(&p, "ST_POU_KIND_DEFAULTED"));
+    assert_eq!(kinds(&p), [(PouKind::FunctionBlock, "FB_A"), MAIN]);
+}
+
+/// Issue #42 repro: a real parser error (`T#3S`) in the first POU must not
+/// drop the `PROGRAM` that follows it from the IR.
+#[test]
+fn multi_pou_unit_keeps_the_program_after_a_function_block() {
+    let src = "FUNCTION_BLOCK FB_Delay\nVAR_INPUT IN : BOOL; END_VAR\n\
+               VAR_OUTPUT Q : BOOL; END_VAR\nVAR t : TON; END_VAR\n\
+               t(IN := IN, PT := T#3S);\nQ := t.Q;\nEND_FUNCTION_BLOCK\n\n\
+               PROGRAM Main\nVAR d : FB_Delay; x : BOOL; END_VAR\nd(IN := x);\nEND_PROGRAM\n";
+    let p = import(src);
+    assert!(has_warning(&p, "ST_PARSE_WARNING"));
+    assert!(!has_warning(&p, "ST_POU_KIND_DEFAULTED"));
+    let fb = (PouKind::FunctionBlock, "FB_Delay");
+    assert_eq!(kinds(&p), [fb, MAIN]);
+    // Same contract as a clean parse: each POU carries the whole unit.
+    for pou in &p.pous {
+        assert_eq!(pou.body, PouBody::StructuredText(src.to_string()));
+    }
+}
+
+#[test]
+fn every_header_kind_is_kept_in_source_order() {
+    let src = format!(
+        "FUNCTION Scale : REAL\n{BROKEN}\nEND_FUNCTION\n\
+         function_block PUBLIC FB_B EXTENDS FB_Base\nEND_FUNCTION_BLOCK\n\
+         (* PROGRAM InComment *)\n// FUNCTION_BLOCK InLineComment\n\
+         PROGRAM Main\ns := 'PROGRAM InString';\nEND_PROGRAM\n"
+    );
+    let p = import(&src);
+    assert!(!has_warning(&p, "ST_POU_KIND_DEFAULTED"));
+    let f = (PouKind::Function, "Scale");
+    let fb = (PouKind::FunctionBlock, "FB_B");
+    assert_eq!(kinds(&p), [f, fb, MAIN]);
+}
+
+#[test]
+fn end_keywords_and_keyword_prefixes_do_not_start_a_pou() {
+    let src = format!(
+        "PROGRAM Main\n{BROKEN}\nPROGRAMS := 1; FUNCTION_BLOCKX := 2;\nEND_PROGRAM\n\
+         END_FUNCTION_BLOCK END_FUNCTION\n"
+    );
+    assert_fallback_kind(&src, PouKind::Program, "Main");
+}
+
+#[test]
+fn unnamed_headers_in_a_multi_pou_unit_get_distinct_names() {
+    let src = format!("FUNCTION_BLOCK 9bad\n{BROKEN}\nPROGRAM\n");
+    let p = import(&src);
+    let fb = (PouKind::FunctionBlock, "fallback_0");
+    let prog = (PouKind::Program, "fallback_1");
+    assert_eq!(kinds(&p), [fb, prog]);
+}
+
+#[test]
+fn code_before_the_first_keyword_still_defaults_to_one_program() {
+    assert_defaulted("@@@ FUNCTION_BLOCK FB_A\nPROGRAM Main\n");
+    assert_defaulted(&format!("@@@\nFUNCTION_BLOCK FB_A\n{BROKEN}\n"));
 }
 
 #[test]
