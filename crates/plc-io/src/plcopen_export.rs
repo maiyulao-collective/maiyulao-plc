@@ -271,7 +271,7 @@ fn write_pou(
         PouBody::StructuredText(src) => out.xhtml("ST", &[], src)?,
         PouBody::InstructionList(src) => out.xhtml("IL", &[], src)?,
         PouBody::Ladder(rungs) => {
-            crate::plcopen_ld_export::write_ld_rungs(out, rungs)?;
+            crate::plcopen_ld_export::write_ld_rungs(out, rungs, &path, warnings)?;
         }
         PouBody::Fbd(graph) => write_fbd(out, graph, &path, warnings)?,
         PouBody::Sfc(chart) => write_sfc(out, chart, &path, warnings)?,

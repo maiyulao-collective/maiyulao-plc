@@ -38,9 +38,11 @@ pub mod cache;
 pub mod load;
 mod plcopen_export;
 mod plcopen_graph;
+mod plcopen_ld_comment;
 mod plcopen_ld_export;
 pub mod simaticml;
 mod twincat_decl;
+mod union_find;
 pub mod vendor_export;
 mod xml_out;
 
@@ -1381,7 +1383,7 @@ mod tests {
             coil(3, "Q1", &[2]),
             coil(4, "Q2", &[2]),
             right_rail(5, &[3, 4]),
-            r#"<comment localId="9"><content/></comment>"#.to_string(),
+            r#"<jump localId="9" label="L"/>"#.to_string(),
         ]
         .concat();
         let proj = ld_project(&body);
