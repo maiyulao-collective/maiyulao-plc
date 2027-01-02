@@ -10,8 +10,10 @@
 //!   become `Name.MainRoutine`); the first routine's variables are the
 //!   program-scoped `Tags`; `l5x:Program` / `l5x:Routine` slots restore their
 //!   attributes;
-//! * LD rungs become RLL neutral text (`XIC` / `XIO` / `ONS`, `OTE` / `OTL` /
-//!   `OTU`, `[a,b]` branches, boxes with positional operands); ST bodies become
+//! * LD rungs become RLL neutral text (`XIC` / `XIO`, `OTE` / `OTL` / `OTU`,
+//!   `[a,b]` branches, boxes with positional operands, the imported Logix
+//!   one-shot block as `ONS(storage)`); IEC edge contacts have no RLL
+//!   equivalent and are written as level `XIC` with a POU note; ST bodies become
 //!   numbered `STContent` lines; all text goes into CDATA (split at `]]>`);
 //! * empty elements are always expanded (`<Tag ...></Tag>`) because the pinned
 //!   `l5x` validator counts `<a/>` as an unclosed nesting level.
@@ -101,6 +103,7 @@ pub fn export_l5x(ir: &ProjIR, budget: &mut FuelBudget) -> Result<VendorExport, 
     // Programs in first-appearance order, routines in POU order.
     let mut programs: Vec<(&str, Vec<Routine<'_>>)> = Vec::new();
     let mut names: Vec<Option<String>> = vec![None; ir.pous.len()];
+    let mut notes: Vec<Option<String>> = vec![None; ir.pous.len()];
     for (i, pou) in ir.pous.iter().enumerate() {
         budget.consume(1, "export L5X routine")?;
         if !matches!(pou.body, PouBody::Ladder(_) | PouBody::StructuredText(_)) {
@@ -111,6 +114,17 @@ pub fn export_l5x(ir: &ProjIR, budget: &mut FuelBudget) -> Result<VendorExport, 
             .split_once('.')
             .unwrap_or((pou.name.as_str(), "MainRoutine"));
         names[i] = Some(format!("{prog}.{routine}"));
+        if let PouBody::Ladder(rungs) = &pou.body {
+            let mut edges = 0;
+            for rung in rungs {
+                edges += edge_contacts(&rung.root, 1, budget)?;
+            }
+            if edges > 0 {
+                notes[i] = Some(format!(
+                    "{edges} IEC edge contact(s) (XICP / XICN) written as level XIC: RLL has no operand-edge contact (ONS one-shots the rung-condition-in and writes its operand)"
+                ));
+            }
+        }
         match programs.iter_mut().find(|(p, _)| *p == prog) {
             Some((_, list)) => list.push((routine, pou)),
             None => programs.push((prog, vec![(routine, pou)])),
@@ -127,7 +141,34 @@ pub fn export_l5x(ir: &ProjIR, budget: &mut FuelBudget) -> Result<VendorExport, 
     }
     out.end("Controller").map_err(xml_err)?;
     out.end("RSLogix5000Content").map_err(xml_err)?;
-    finish(VendorFormat::L5x, ir, out, &names, &[], budget)
+    finish(VendorFormat::L5x, ir, out, &names, &notes, budget)
+}
+
+/// IEC edge contacts (`XICP` / `XICN`) of an LD tree, which RLL can only write
+/// as level `XIC` contacts.
+fn edge_contacts(node: &LdNode, depth: usize, budget: &mut FuelBudget) -> Result<usize, PlcError> {
+    budget.check_depth(depth, "export RLL rung")?;
+    Ok(match node {
+        LdNode::Series { items } => {
+            let mut n = 0;
+            for item in items {
+                n += edge_contacts(item, depth + 1, budget)?;
+            }
+            n
+        }
+        LdNode::Parallel { branches } => {
+            let mut n = 0;
+            for branch in branches {
+                n += edge_contacts(branch, depth + 1, budget)?;
+            }
+            n
+        }
+        LdNode::Contact {
+            contact_kind: ContactKind::RisingEdge | ContactKind::FallingEdge,
+            ..
+        } => 1,
+        LdNode::Contact { .. } | LdNode::Coil { .. } | LdNode::Block { .. } | LdNode::Empty => 0,
+    })
 }
 
 fn pairs(list: &[(String, String)]) -> Vec<(&str, &str)> {
@@ -285,10 +326,13 @@ fn rll_text(node: &LdNode, out: &mut String, depth: usize, budget: &mut FuelBudg
             contact_kind,
             ..
         } => {
+            // RLL has no contact that samples its operand's edge: `ONS(X)`
+            // one-shots the rung-condition-in and writes `X` as its storage
+            // bit, so an IEC edge contact is written as a level `XIC` and
+            // reported through the POU note (see `edge_contacts`).
             let m = match contact_kind {
-                ContactKind::Normal | ContactKind::FallingEdge => "XIC",
+                ContactKind::Normal | ContactKind::RisingEdge | ContactKind::FallingEdge => "XIC",
                 ContactKind::Negated => "XIO",
-                ContactKind::RisingEdge => "ONS",
             };
             (m, vec![operand.as_str()])
         }

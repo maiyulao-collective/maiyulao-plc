@@ -1,12 +1,14 @@
 //! Stateful IEC 61131-3 standard function blocks for the Ladder simulator.
 //!
 //! Implements `TON`, `TOF`, `TP`, `CTU`, `CTD`, `RS`, `SR`, `R_TRIG` and
-//! `F_TRIG` against a deterministic virtual clock: every scan advances time by
+//! `F_TRIG` (plus the Rockwell Logix `ONS` one-shot imported from L5X, whose
+//! state is its storage bit in the process image) against a deterministic
+//! virtual clock: every scan advances time by
 //! an explicit `dt_ms`, so the same scenario always produces the same trace.
 //! Instance state (`Q`, `ET`, `CV`, edge memory) is kept across scans keyed by
 //! the block's instance name (or `#<block id>` when the block is anonymous).
 
-use plc_ir::{PinBinding, PlcError};
+use plc_ir::{logix_ons_storage, PinBinding, PlcError, LOGIX_ONS_BLOCK, LOGIX_ONS_STORAGE_PIN};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -437,6 +439,15 @@ impl FbInstance {
 
 /// Why an LD block is not simulated and only passes power through.
 pub(crate) fn unsupported_reason(name: &str, inputs: &[PinBinding]) -> Option<String> {
+    if name.trim().eq_ignore_ascii_case(LOGIX_ONS_BLOCK) {
+        return match logix_ons_storage(name, inputs) {
+            Some(_) => None,
+            None => Some(format!(
+                "'{}' needs exactly one {LOGIX_ONS_STORAGE_PIN} (storage bit) input",
+                name.trim()
+            )),
+        };
+    }
     let Some(kind) = FbKind::from_name(name) else {
         return Some(format!(
             "'{}' is not a simulated standard block",
@@ -560,6 +571,13 @@ impl FbRuntime {
     ) -> Result<bool, PlcError> {
         if unsupported_reason(name, inputs).is_some() {
             return Ok(power_in);
+        }
+        if let Some(bit) = logix_ons_storage(name, inputs) {
+            // Logix `ONS`: one-shot on the rung-condition-in, the storage bit
+            // holds the previous rung-in and is written by the instruction.
+            let was = image.read_bool(bit)?.unwrap_or(false);
+            image.write_bool(bit, power_in)?;
+            return Ok(power_in && !was);
         }
         let Some(kind) = FbKind::from_name(name) else {
             return Ok(power_in);

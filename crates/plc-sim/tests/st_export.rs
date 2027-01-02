@@ -386,3 +386,76 @@ fn keeps_distinct_generated_pous_with_identical_bodies_and_wraps_statement_bodie
     );
     assert!(export.warnings.is_empty(), "{:?}", export.warnings);
 }
+
+/// Issue #46: the L5X `ONS(Start_ONS)` one-shot samples the rung-condition-in
+/// and writes its storage bit; it is never an `R_TRIG` on the storage bit.
+#[test]
+fn logix_ons_one_shots_the_rung_in_and_writes_the_storage_bit() {
+    let ons = LdNode::Block {
+        id: "n1".into(),
+        name: plc_ir::LOGIX_ONS_BLOCK.into(),
+        instance: None,
+        inputs: vec![plc_ir::PinBinding {
+            pin: plc_ir::LOGIX_ONS_STORAGE_PIN.into(),
+            operand: "Start_ONS".into(),
+        }],
+        outputs: Vec::new(),
+    };
+    let project = Project {
+        schema_version: IR_SCHEMA_VERSION.into(),
+        name: "OnsDemo".into(),
+        source_format: SourceFormat::L5x,
+        data_types: Vec::new(),
+        global_tags: vec![
+            tag("Start_PB", "BOOL", VarScope::Global),
+            tag("Start_ONS", "BOOL", VarScope::Global),
+            tag("Pulse", "BOOL", VarScope::Global),
+        ],
+        pous: vec![Pou {
+            name: "MainProgram".into(),
+            kind: PouKind::Program,
+            language: PouLanguage::Ld,
+            return_type: None,
+            variables: Vec::new(),
+            body: PouBody::Ladder(vec![Rung {
+                number: 0,
+                comment: None,
+                raw_text: None,
+                root: LdNode::Series {
+                    items: vec![
+                        LdNode::Contact {
+                            id: "n0".into(),
+                            operand: "Start_PB".into(),
+                            contact_kind: ContactKind::Normal,
+                        },
+                        ons,
+                        LdNode::Coil {
+                            id: "n2".into(),
+                            operand: "Pulse".into(),
+                            coil_kind: CoilKind::Normal,
+                        },
+                    ],
+                },
+            }]),
+            span: None,
+        }],
+        warnings: Vec::new(),
+    };
+    let export = export_project_st_with_warnings(&project);
+    let st = &export.source;
+    assert!(st.contains("    mlp_r0_os0 : BOOL;\n"), "{st}");
+    let fired = st
+        .find("    mlp_r0_os0 := Start_PB AND NOT Start_ONS;")
+        .unwrap_or(usize::MAX);
+    let stored = st
+        .find("    Start_ONS := Start_PB;\n")
+        .unwrap_or(usize::MAX);
+    let pulse = st.find("    Pulse := mlp_r0_os0;\n").unwrap_or(usize::MAX);
+    assert!(
+        fired < stored && stored < pulse && pulse < usize::MAX,
+        "{st}"
+    );
+    assert!(!st.contains("R_TRIG"), "{st}");
+    assert!(!st.contains("TODO"), "{st}");
+    assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+}
